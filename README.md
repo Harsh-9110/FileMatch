@@ -6,7 +6,7 @@ Find exact duplicate photos, documents, videos and other files on internal Windo
 
 [Microsoft Store](https://apps.microsoft.com/detail/9NFKW96Z2T58) · [Source releases](https://github.com/Harsh-9110/FileMatch/releases)
 
-## Version 1.0.2
+## Version 1.0.3
 
 - Scan defaults to all verified internal drives. Whole PC refreshes that scope, and Choose folders limits it.
 - Matches are independent of file names, extensions and folders. All regular nonempty file types are included, including extensionless files and additional video formats.
@@ -18,7 +18,7 @@ Find exact duplicate photos, documents, videos and other files on internal Windo
 - Protected system/application files, hidden/read-only files and virtual disks are review-only. Docker/WSL disk images cannot be removed by FileMatch.
 - Large-video scanning can be stopped between read chunks. Reading all internal drives may take time.
 
-Version 1.0.2 is an update build. Store availability depends on Microsoft's certification and rollout. Historical GitHub EXEs are unsigned and can be blocked by Windows. Keep Windows security protections enabled.
+Version 1.0.3 is an update build. Store availability depends on Microsoft's certification and rollout. Historical GitHub EXEs are unsigned and can be blocked by Windows. Keep Windows security protections enabled.
 
 Review paths and keep backups before confirming a move. Identical files can serve different projects. FileMatch never deliberately falls back to permanent deletion. Files that exceed the Windows Recycle Bin limit may be refused. Moving files to the Bin does not free their space until you empty it using Windows.
 
@@ -36,3 +36,4 @@ python -I build.py
 The single EXE is produced under dist and is unsigned. Microsoft Store MSIX uploads use the exact reserved product identity and are signed by the Store after approval. macOS has no tested public release.
 
 [Privacy policy](PRIVACY.md) · [Support](https://github.com/Harsh-9110/FileMatch/issues)
+

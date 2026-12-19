@@ -421,10 +421,10 @@ from PIL import Image,ImageOps,ImageTk
 
 from datetime import datetime
 
-NAVY='#142b40'
-TEAL='#086b60'
-MUTED='#52677b'
-BG='#f1f5f7'
+NAVY='#162c3d'
+TEAL='#0d8074'
+MUTED='#64748b'
+BG='#eef3f7'
 WHITE='#ffffff'
 SCOPES=['All folders','Same folder']+[d[:2]+' drive' for d in fixed_drives()]
 KINDS=['All types',*CATEGORIES,'Other']
@@ -433,8 +433,10 @@ FONT='Segoe UI'
 def label(parent,text,size=10,color=NAVY,bold=False,**kw):
     return tk.Label(parent,text=text,bg=parent['bg'],fg=color,font=(FONT,size,'bold' if bold else 'normal'),**kw)
 def button(parent,text,cmd,bg=WHITE,fg=NAVY):
-    return tk.Button(parent,text=text,command=cmd,bg=bg,fg=fg,activebackground='#cee6e3',activeforeground=NAVY,
-                     padx=12,pady=6,bd=0,font=(FONT,10,'bold'),cursor='hand2',disabledforeground='#96abb1')
+    return tk.Button(parent,text=text,command=cmd,bg=bg,fg=fg,activebackground='#d7eee9',activeforeground=NAVY,
+                     padx=14,pady=8,bd=0,relief='flat',highlightthickness=1,
+                     highlightbackground='#dbe5ec' if bg==WHITE else bg,highlightcolor='#33b5a3',
+                     font=(FONT,9,'bold'),cursor='hand2',disabledforeground='#91a4b4')
 
 class LargePage:
     def __init__(self,owner,bar):
@@ -456,7 +458,7 @@ class LargePage:
         self.bar.pack(fill='x',pady=(0,10))
         self.status=label(self.bar,'',10,MUTED)
         self.status.pack(side='right')
-        label(self.bar,'Files larger than',12,NAVY,True).pack(side='left')
+        label(self.bar,'Explore your storage',14,NAVY,True).pack(side='left')
         self.buttons={}
         choices=tk.Frame(self.panel,bg=BG)
         choices.pack(fill='x')
@@ -689,13 +691,21 @@ class Window:
         r.protocol('WM_DELETE_WINDOW',self.close)
         style=ttk.Style()
         style.theme_use('clam')
-        style.configure('Treeview',font=(FONT,10),rowheight=34,background=WHITE,fieldbackground=WHITE,borderwidth=0,foreground=NAVY)
-        style.configure('Treeview.Heading',font=(FONT,9,'bold'),background='#e4edf0',foreground=NAVY,relief='flat')
-        style.map('Treeview',background=[('selected','#c7e9e1')],foreground=[('selected',NAVY)])
-        label(r,'by Harsh Trivedi',9,MUTED,anchor='e',padx=18,pady=4).pack(side='bottom',fill='x')
-        top=tk.Frame(r,bg=NAVY,padx=18,pady=12)
+        style.configure('Treeview',font=(FONT,10),rowheight=38,background=WHITE,fieldbackground=WHITE,borderwidth=0,foreground=NAVY)
+        style.configure('Treeview.Heading',font=(FONT,9,'bold'),background='#e8eff4',foreground=MUTED,relief='flat',padding=(8,9))
+        style.map('Treeview',background=[('selected','#d6eee8')],foreground=[('selected','#0a5f56')])
+        style.configure('TCombobox',padding=(8,6),arrowsize=13,fieldbackground=WHITE,foreground=NAVY)
+        style.map('TCombobox',fieldbackground=[('readonly',WHITE)],selectbackground=[('readonly',WHITE)],selectforeground=[('readonly',NAVY)])
+        label(r,'by Harsh Trivedi',9,MUTED,anchor='e',padx=20,pady=7).pack(side='bottom',fill='x')
+        top=tk.Frame(r,bg=NAVY,padx=20,pady=14)
         top.pack(fill='x')
-        label(top,'FileMatch',17,WHITE,True).pack(side='left')
+        logo=label(top,'F',19,WHITE,True,padx=12,pady=2)
+        logo.configure(bg=TEAL)
+        logo.pack(side='left',padx=(0,10))
+        brand=tk.Frame(top,bg=NAVY)
+        brand.pack(side='left')
+        label(brand,'FileMatch',18,WHITE,True).pack(anchor='w')
+        label(brand,'Find copies. Reclaim space.',8,'#a8c4d1').pack(anchor='w')
         self.dup_tab=button(top,'Duplicates',lambda:self.switch(False))
         self.dup_tab.pack(side='left',padx=(25,6))
         self.big_tab=button(top,'Large files',lambda:self.switch(True))
@@ -715,7 +725,7 @@ class Window:
         self.duplicate_panel=tk.Frame(self.r,bg=BG)
         r=self.duplicate_panel
         self.status=label(r,'',12,NAVY,True,anchor='w')
-        self.status.pack(fill='x',padx=18,pady=(12,4))
+        self.status.pack(fill='x',padx=20,pady=(18,6))
         row=tk.Frame(r,bg=BG)
         row.pack(fill='x',padx=18,pady=(4,10))
         self.kind=ttk.Combobox(row,values=KINDS,state='readonly',width=14,font=(FONT,10))
@@ -727,6 +737,7 @@ class Window:
         self.scope.pack(side='left',padx=10)
         self.scope.bind('<<ComboboxSelected>>',lambda e:self.filter())
         self.totals=label(row,'',10,TEAL,True)
+        self.totals.configure(bg='#dcefe9',padx=10,pady=5)
         self.totals.pack(side='left',padx=4)
         self.allbtn=button(row,'Select all extras',self.select_all,TEAL,WHITE)
         self.allbtn.pack(side='right')
@@ -745,12 +756,12 @@ class Window:
         self.note.pack(side='bottom',fill='x',padx=18,pady=8)
         body=tk.Frame(r,bg=BG)
         body.pack(fill='both',expand=True,padx=18)
-        left=tk.Frame(body,bg=WHITE,width=395)
+        left=tk.Frame(body,bg=WHITE,width=360,highlightthickness=1,highlightbackground='#dbe5ec')
         left.pack(side='left',fill='y',padx=(0,12))
         left.pack_propagate(False)
-        self.list=self.table(left,[('Type',91),('Extras',78),('Extra size',122),('Picked',80)])
+        self.list=self.table(left,[('Type',80),('Extras',65),('Extra size',110),('Picked',65)])
         self.list.bind('<<TreeviewSelect>>',self.pick_group)
-        right=tk.Frame(body,bg=WHITE,padx=12,pady=10)
+        right=tk.Frame(body,bg=WHITE,padx=14,pady=12,highlightthickness=1,highlightbackground='#dbe5ec')
         right.pack(side='left',fill='both',expand=True)
         self.pic=label(right,'',12,NAVY,True,justify='left',anchor='w',padx=12)
         self.pic.bind('<Configure>',lambda e:self.pic.config(wraplength=max(100,e.width-35-(240 if self.thumbnail else 0))))
@@ -782,7 +793,7 @@ class Window:
         dialog.geometry('700x470')
         dialog.transient(self.r)
         dialog.configure(bg=BG,padx=16,pady=14)
-        label(dialog,'FileMatch 1.0.2   /   Windows x64',14,NAVY,True).pack(anchor='w')
+        label(dialog,'FileMatch 1.0.3   /   Windows x64',14,NAVY,True).pack(anchor='w')
         label(dialog,'by Harsh Trivedi',10,MUTED).pack(anchor='w',pady=(4,0))
         label(dialog,'Runs locally. Review the paths before moving copies to the Recycle Bin.',10,MUTED).pack(anchor='w',pady=(4,12))
         from tkinter.scrolledtext import ScrolledText
