@@ -509,6 +509,7 @@ class Window:
         style.configure('Treeview',font=(FONT,10),rowheight=34,background=WHITE,fieldbackground=WHITE,borderwidth=0,foreground=NAVY)
         style.configure('Treeview.Heading',font=(FONT,9,'bold'),background='#e4edf0',foreground=NAVY,relief='flat')
         style.map('Treeview',background=[('selected','#c7e9e1')],foreground=[('selected',NAVY)])
+        label(r,'by Harsh Trivedi',9,MUTED,anchor='e',padx=18,pady=4).pack(side='bottom',fill='x')
         top=tk.Frame(r,bg=NAVY,padx=18,pady=12)
         top.pack(fill='x')
         label(top,'FileMatch',17,WHITE,True).pack(side='left')
@@ -593,7 +594,8 @@ class Window:
         dialog.geometry('700x470')
         dialog.transient(self.r)
         dialog.configure(bg=BG,padx=16,pady=14)
-        label(dialog,'FileMatch 1.0.0   /   Windows x64',14,NAVY,True).pack(anchor='w')
+        label(dialog,'FileMatch 1.0.1   /   Windows x64',14,NAVY,True).pack(anchor='w')
+        label(dialog,'by Harsh Trivedi',10,MUTED).pack(anchor='w',pady=(4,0))
         label(dialog,'Runs locally. Review the paths before moving copies to the Recycle Bin.',10,MUTED).pack(anchor='w',pady=(4,12))
         from tkinter.scrolledtext import ScrolledText
         txt=ScrolledText(dialog,wrap='word',bg=WHITE,fg=NAVY,font=(FONT,10),bd=0,padx=12,pady=12)

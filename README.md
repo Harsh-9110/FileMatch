@@ -2,18 +2,20 @@
 
 Find exact duplicate photos, documents and videos, or browse large files by size, type and drive. FileMatch runs locally on 64-bit Windows.
 
-[Download the portable ZIP](https://github.com/Harsh-9110/FileMatch/releases/latest/download/FileMatch-Windows-x64.zip) · [Release notes](https://github.com/Harsh-9110/FileMatch/releases)
+**by Harsh Trivedi**
 
-1. Download **FileMatch-Windows-x64.zip**.
-2. Right-click it in File Explorer and choose **Extract All**.
-3. Open **Start FileMatch.cmd** in the extracted FileMatch folder. Keep the app folder beside it.
+[Releases and download status](https://github.com/Harsh-9110/FileMatch/releases)
 
-No Python installation is needed. The portable app opened on the maintainer laptop
-while the standalone EXE was blocked. Other security policies may still block
-scripts or runtime components, so compatibility is not guaranteed on every PC.
+**Windows download limitation**  
+Smart App Control has blocked both the unsigned standalone EXE and the downloaded
+portable ZIP's Start FileMatch.cmd launcher on the maintainer PC.
+The portable package passed a local startup test, but that test did not reproduce
+the restrictions applied to files downloaded from the internet.
+Extraction alone does not solve this issue.
 
-The separate **FileMatch.exe** download remains unsigned and can be blocked by
-Smart App Control. SignPath approval and a signed release are pending.
+A broadly usable trusted Windows release remains pending. The SignPath
+application has been submitted. Keep Windows security protections enabled.
+Do not use the portable ZIP as a promised fix for Smart App Control.
 
 - **Duplicates** compares file contents byte for byte. Choose folders and scan, then review which copy to keep. **Select shown** follows filters. **Select all extras** includes all scanned groups.
 - **Large files** is read-only. Double-click a row to locate the file in Explorer.
