@@ -9,7 +9,7 @@ CATEGORIES={
     'PDFs': 'pdf',
     'Documents': 'doc docx docm dot odt rtf txt ppt pptx pptm odp pps ppsx pages key',
     'Spreadsheets': 'csv xls xlsx xlsm ods numbers tsv',
-    'Videos': 'mp4 mov mkv avi mpg mpeg m4v webm wmv 3gp flv vob mts m2ts',
+    'Videos': 'mp4 mov mkv avi mpg mpeg mpe m4v webm wmv 3gp 3g2 flv vob mts m2ts ts mxf m2v ogv qt divx',
     'Audio': 'mp3 m4a wav flac opus ogg wma aac amr aiff mid',
     'Archives': 'zip rar 7z tar gz bz2 xz tgz iso cbz cbr',
     'Books': 'epub mobi azw azw3 djvu',
@@ -18,8 +18,10 @@ CATEGORIES={
 TYPES={'.'+x:key for key,ext in CATEGORIES.items() for x in ext.split()}
 def category(p):
     return TYPES.get(p.path.suffix.lower(),'Other')
-IGNORE = set('windows|program files|program files (x86)|programdata|appdata|system volume information|node_modules|venv|__pycache__|codex|cacheclip|recovery|windowsapps|windows.old|rockstar games|site-packages|bower_components'.split('|'))
+IGNORE = set('windows|program files|program files (x86)|programdata|appdata|system volume information|node_modules|venv|__pycache__|recovery|windowsapps|windows.old|rockstar games|site-packages|bower_components'.split('|'))
 UNSAFE = 0x441406  # hidden, system, reparse, offline, recall-on-access
+SCAN_UNSAFE = 0x441400  # Links and cloud placeholders; hidden/system files may be read.
+VIRTUAL_DISKS={'.vhd','.vhdx','.vdi','.vmdk','.qcow','.qcow2'}
 HOME = Path.home()
 PICS = HOME/'Pictures'
 DEFAULT = [p for p in [HOME/'Pictures', HOME/'Desktop', HOME/'Downloads', HOME/'Documents', HOME/'Videos', HOME/'Music'] if p.is_dir()]
@@ -31,12 +33,17 @@ def space(n):
         n /= 1000
 
 def folder_ok(path):
-    if not path.is_absolute() or path.drive.startswith('\\') or ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor)) != 3:
+    if not path.is_absolute() or not internal_drive(path.anchor):
         return False
     for part in (path,*path.parents):
-        if part.name and (part.name.lower().startswith(('onedrive','$','.')) or part.lstat().st_file_attributes & UNSAFE):
+        if part.name and (part.name.lower() in IGNORE or part.name.lower().startswith(('onedrive','$','.')) or part.lstat().st_file_attributes & UNSAFE):
             return False
     return True
+
+def scan_folder_ok(path):
+    if not path.is_absolute() or not internal_drive(path.anchor):
+        return False
+    return not any(part.lstat().st_file_attributes & SCAN_UNSAFE for part in (path,*path.parents))
 
 def signature(s):
     return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns)
@@ -45,6 +52,7 @@ def signature(s):
 class File:
     path: Path
     sig: tuple
+    safe: bool = True
     @property
     def size(self):
         return self.sig[2]
@@ -64,9 +72,41 @@ def large_type(p):
     return LARGE_TYPES.get(p.path.suffix.lower(),'Other')
 
 def fixed_drives():
+    return [str(d) for d in scan_drives()]
+
+def internal_drive(root):
+    # USB hard disks can report DRIVE_FIXED, so also check the storage bus.
+    if ctypes.windll.kernel32.GetDriveTypeW(str(root))!=3:return False
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    create=kernel.CreateFileW
+    create.argtypes=[ctypes.c_wchar_p,ctypes.c_uint32,ctypes.c_uint32,ctypes.c_void_p,ctypes.c_uint32,ctypes.c_uint32,ctypes.c_void_p]
+    create.restype=ctypes.c_void_p
+    control=kernel.DeviceIoControl
+    control.argtypes=[ctypes.c_void_p,ctypes.c_uint32,ctypes.c_void_p,ctypes.c_uint32,ctypes.c_void_p,ctypes.c_uint32,ctypes.POINTER(ctypes.c_uint32),ctypes.c_void_p]
+    control.restype=ctypes.c_int
+    close=kernel.CloseHandle
+    close.argtypes=[ctypes.c_void_p]
+    close.restype=ctypes.c_int
+    handle=create('\\\\.\\'+str(root).rstrip('\\/'),0,7,None,3,0,None)
+    if handle in (None,ctypes.c_void_p(-1).value):return False
+    try:
+        query=(ctypes.c_uint32*3)(0,0,0)
+        output=ctypes.create_string_buffer(4096)
+        used=ctypes.c_uint32()
+        if not control(handle,0x2D1400,query,ctypes.sizeof(query),output,len(output),ctypes.byref(used),None) or used.value<32:return False
+        removable=output.raw[10]
+        bus=int.from_bytes(output.raw[28:32],'little')
+        if removable or bus not in (1,2,3,8,10,11,16,17,18,19):return False
+        hotplug=ctypes.create_string_buffer(8)
+        used.value=0
+        if not control(handle,0x2D0C14,None,0,hotplug,len(hotplug),ctypes.byref(used),None) or used.value<8:return False
+        return not any(hotplug.raw[4:7])
+    finally:close(handle)
+
+def scan_drives():
     mask=ctypes.windll.kernel32.GetLogicalDrives()
-    roots=[chr(65+i)+':\\' for i in range(26) if mask & (1<<i)]
-    return [d for d in roots if ctypes.windll.kernel32.GetDriveTypeW(d)==3]
+    roots=[Path(chr(65+i)+':'+os.sep) for i in range(26) if mask & (1<<i)]
+    return [d for d in roots if internal_drive(d)]
 
 class LargeScan:
     # Enumerate metadata only. Never add these records to the duplicate cleanup plan.
@@ -80,6 +120,9 @@ class LargeScan:
         seen=set()
         skipped={'$recycle.bin','system volume information','recovery','windows','$windows.~bt','$windows.~ws'}
         for root in roots:
+            if not internal_drive(Path(root).anchor):
+                self.errors+=1
+                continue
             self.drive=os.path.splitdrive(str(root))[0]
             base=os.path.abspath(root)
             pending=[base]
@@ -87,6 +130,8 @@ class LargeScan:
                 if self.stop:return
                 folder=pending.pop()
                 try:
+                    try:recycle_folder=folder_ok(Path(folder))
+                    except OSError:recycle_folder=False
                     with os.scandir(folder) as entries:
                         for e in entries:
                             if self.stop:return
@@ -108,30 +153,32 @@ class LargeScan:
                                 key=(info.st_dev,info.st_ino) if info.st_ino else path
                                 if key in seen:continue
                                 seen.add(key)
-                                self.files.append(File(path,signature(info)))
+                                self.files.append(File(path,signature(info),safe=recycle_folder and not bool(info.st_file_attributes & (UNSAFE|1)) and info.st_nlink==1 and path.suffix.lower() not in VIRTUAL_DISKS))
                             except OSError:self.errors+=1
                 except OSError:self.errors+=1
         self.files.sort(key=lambda p:p.size,reverse=True)
 
-def current(p):
-    if not folder_ok(p.path.parent):
+def current(p,for_scan=False):
+    if not (scan_folder_ok(p.path.parent) if for_scan else folder_ok(p.path.parent)):
         raise OSError('Folder unavailable')
     s=p.path.lstat()
-    if s.st_file_attributes & UNSAFE or not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or signature(s)!=p.sig:
+    if s.st_file_attributes & (SCAN_UNSAFE if for_scan else UNSAFE) or not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or signature(s)!=p.sig:
         raise OSError('File has changed or is linked')
     return s
 
-def digest(f):
+def digest(f,stopped=None):
     f.seek(0)
     h=hashlib.sha256()
     for chunk in iter(lambda:f.read(1024*1024),b''):
+        if stopped and stopped():raise InterruptedError('Scan stopped')
         h.update(chunk)
     return h.digest()
 
-def equal(f,g):
+def equal(f,g,stopped=None):
     f.seek(0)
     g.seek(0)
     while True:
+        if stopped and stopped():raise InterruptedError('Scan stopped')
         a=f.read(512*1024)
         if a!=g.read(512*1024): return False
         if not a: return f.tell()>0
@@ -142,8 +189,8 @@ def priority(p):
     copy=bool(re.search(r'\(\d+\)$|\bcopy\b| - copy',p.path.stem,re.I))
     if category(p)=='Photos':
         rank=0 if PICS in p.path.parents else 1 if HOME/'Pictures' in p.path.parents else 3 if HOME/'Downloads' in p.path.parents else 2
-        return (rank,copy,p.sig[3],len(name),name)
-    return (copy,rank,len(name),p.sig[3],name)
+        return (p.safe,rank,copy,p.sig[3],len(name),name)
+    return (p.safe,copy,rank,len(name),p.sig[3],name)
 
 class Scan:
     def __init__(self):
@@ -151,70 +198,115 @@ class Scan:
         self.status='Looking for files…'
         self.stop=False
         self.groups=[]
+        self.roots=[]
+        self.reasons=defaultdict(int)
+        self.examples=[]
+        self.types=defaultdict(int)
+
+    def skip(self,reason,path,linked=False):
+        if linked:self.links+=1
+        else:self.skipped+=1
+        self.reasons[reason]+=1
+        if len(self.examples)<100:self.examples.append((reason,str(path)))
+
+    def report(self):
+        state='Stopped before completion' if self.stop else 'Finished'
+        text=[state,'','Selected folders (including subfolders):',*map(str,self.roots),
+              '',f'Eligible files found: {self.count:,}',f'Exact duplicate groups: {len(self.groups):,}',
+              '', 'Files found by type:']
+        text.extend(f'{name}: {count:,}' for name,count in sorted(self.types.items()))
+        text+=['','Skipped entries (a skipped folder can contain many files):']
+        text.extend(f'{reason}: {count:,}' for reason,count in sorted(self.reasons.items()))
+        if not self.reasons:text.append('None')
+        if self.examples:
+            text+=['','First 100 skipped entries:']
+            text.extend(f'{reason}: {path}' for reason,path in self.examples)
+        protected=sum(not p.safe for _,ps in self.groups for p in ps[1:])
+        text+=['',f'Review-only duplicate copies: {protected:,}',
+               'All file extensions are compared by content, including files without an extension.',
+               'Only selected folders are scanned. Both copies must be within those folders.',
+               'Whole PC includes internal drives and hidden folders. External and network storage is excluded.',
+               'Cloud placeholders, symbolic links, junctions, hard links and inaccessible entries are skipped.',
+               'System, application, hidden, read-only and synced copies can be review-only.',
+               'Review-only copies cannot be selected or moved by this app.',
+               'Matching is exact. Edited, recompressed or converted media is not identical.']
+        return '\n'.join(text)
+
     def run(self,roots):
+        self.roots=[Path(os.path.abspath(p)) for p in roots]
         sizes=defaultdict(list)
         seen=set()
-        pending=list(roots)
+        seen_files=set()
+        pending=list(self.roots)
         while pending:
             if self.stop:return
             folder=pending.pop()
             if folder in seen:continue
             seen.add(folder)
             try:
-                if not folder_ok(folder):
-                    self.skipped+=1
+                if not scan_folder_ok(folder):
+                    self.skip('External, network, unverified drive, cloud placeholder or linked folder',folder)
                     continue
+                try:recycle_folder=folder_ok(folder)
+                except OSError:recycle_folder=False
+                self.status=f'Looking in {str(folder)[-100:]}'
                 with os.scandir(folder) as entries:
                     for entry in entries:
                         if self.stop:return
                         try:
                             name=entry.name.lower()
                             if entry.is_dir(follow_symlinks=False):
-                                if name not in IGNORE and not name.startswith(('.','$','onedrive')) and not entry.stat(follow_symlinks=False).st_file_attributes & UNSAFE:
+                                if name not in ('$recycle.bin','system volume information') and not entry.stat(follow_symlinks=False).st_file_attributes & SCAN_UNSAFE:
                                     pending.append(Path(entry.path))
-                            elif not name.startswith(('~$','.')) and os.path.splitext(name)[1] in TYPES:
-                                if name.endswith('.exe') and not any(x.lower().startswith('download') for x in folder.parts):continue
+                                else:self.skip('Recycle Bin, volume metadata, cloud placeholder or linked folder',entry.path)
+                            else:
                                 p=Path(entry.path)
+                                if p in seen_files:continue
+                                seen_files.add(p)
                                 s=p.lstat()
-                                if not stat.S_ISREG(s.st_mode) or s.st_size==0 or s.st_file_attributes & UNSAFE:
-                                    self.skipped+=1
+                                if not stat.S_ISREG(s.st_mode) or s.st_size==0 or s.st_file_attributes & SCAN_UNSAFE:
+                                    self.skip('Empty, non-regular, cloud placeholder or linked file',p)
                                     continue
                                 if s.st_nlink!=1:
-                                    self.links+=1
+                                    self.skip('Hard-linked file',p,linked=True)
                                     continue
-                                sizes[s.st_size].append(File(p,signature(s)))
+                                record=File(p,signature(s),safe=recycle_folder and not name.startswith(('~$','.')) and not bool(s.st_file_attributes & (UNSAFE|1)) and p.suffix.lower() not in VIRTUAL_DISKS)
+                                sizes[s.st_size].append(record)
+                                self.types[category(record)]+=1
                                 self.count+=1
                                 if self.count%100==0:self.status=f'Found {self.count:,} files…'
-                        except OSError:self.skipped+=1
-            except OSError:self.skipped+=1
+                        except OSError as e:self.skip(f'Cannot inspect entry ({type(e).__name__})',entry.path)
+            except OSError as e:self.skip(f'Cannot read folder ({type(e).__name__})',folder)
         candidates=[p for group in sizes.values() if len(group)>1 for p in group]
         hashes=defaultdict(list)
         for i,p in enumerate(candidates,1):
             if self.stop:return
-            self.status=f'Checking contents   {i:,} / {len(candidates):,}'
+            self.status=f'Checking contents   {i:,} / {len(candidates):,}   •   {p.path.name[:60]} ({space(p.size)})'
             try:
-                current(p)
-                with p.path.open('rb') as f:h=digest(f)
+                current(p,for_scan=True)
+                with p.path.open('rb') as f:h=digest(f,lambda:self.stop)
                 hashes[h].append(p)
-            except OSError:self.skipped+=1
+            except InterruptedError:return
+            except OSError as e:self.skip(f'Cannot compare file ({type(e).__name__})',p.path)
         matches=[(h,sorted(ps,key=priority)) for h,ps in hashes.items() if len(ps)>1]
         for i,(h,ps) in enumerate(matches,1):
             if self.stop:return
             self.status=f'Comparing every byte   {i:,} / {len(matches):,} groups'
             verified=[ps[0]]
             try:
-                current(ps[0])
+                current(ps[0],for_scan=True)
                 with ps[0].path.open('rb') as f:
                     for p in ps[1:]:
                         if self.stop:return
                         try:
-                            current(p)
+                            current(p,for_scan=True)
                             with p.path.open('rb') as g:
-                                if p.sig[:2]!=ps[0].sig[:2] and equal(f,g):verified.append(p)
-                                else:self.skipped+=1
-                        except OSError:self.skipped+=1
-            except OSError:
-                self.skipped+=1
+                                if p.sig[:2]!=ps[0].sig[:2] and equal(f,g,lambda:self.stop):verified.append(p)
+                                else:self.skip('File changed or not an independent exact copy',p.path)
+                        except InterruptedError:return
+                        except OSError as e:self.skip(f'Cannot verify file ({type(e).__name__})',p.path)
+            except OSError as e:
+                self.skip(f'Cannot verify original ({type(e).__name__})',ps[0].path)
                 continue
             if len(verified)>1:self.groups.append((h,verified))
         self.groups.sort(key=lambda x:x[1][0].size*(len(x[1])-1),reverse=True)
@@ -290,9 +382,10 @@ def recycle(path):
         ole.CoUninitialize()
 
 def clean_one(h,keep,extra,action=recycle):
+    if not extra.safe or extra.path.suffix.lower() in VIRTUAL_DISKS:raise OSError('This copy is review-only and cannot be recycled by FileMatch')
     if keep.path==extra.path or keep.sig[:2]==extra.sig[:2] or keep.size!=extra.size:
         raise OSError('No independent original')
-    current(keep)
+    current(keep,for_scan=True)
     if current(extra).st_file_attributes & 1:raise OSError('Read-only file')
     # Windows keeps this reference open without delete sharing during recycling.
     with keep.path.open('rb') as original:
@@ -301,7 +394,7 @@ def clean_one(h,keep,extra,action=recycle):
                 raise OSError('File replaced')
             if digest(original)!=h or not equal(original,copy):
                 raise OSError('Content changed')
-        current(keep)
+        current(keep,for_scan=True)
         current(extra)
         try:
             action(extra.path)
@@ -313,6 +406,12 @@ def clean_one(h,keep,extra,action=recycle):
                     shutil.copyfileobj(original,restored)
                 os.utime(extra.path,ns=(extra.sig[3],extra.sig[3]))
             raise
+
+def recycle_large(p,action=recycle):
+    if not p.safe or p.path.suffix.lower() in VIRTUAL_DISKS:
+        raise OSError('Protected files and virtual disks are review-only')
+    if current(p).st_file_attributes & 1:raise OSError('Read-only file')
+    action(p.path)
 
 
 
@@ -328,7 +427,7 @@ MUTED='#52677b'
 BG='#f1f5f7'
 WHITE='#ffffff'
 SCOPES=['All folders','Same folder']+[d[:2]+' drive' for d in fixed_drives()]
-KINDS=['All types',*CATEGORIES]
+KINDS=['All types',*CATEGORIES,'Other']
 FONT='Segoe UI'
 
 def label(parent,text,size=10,color=NAVY,bold=False,**kw):
@@ -347,6 +446,9 @@ class LargePage:
         self.job=None
         self.entries=[]
         self.filtered=[]
+        self.marked=set()
+        self.recycling=False
+        self.recycle_events=queue.Queue()
         self.sort_col='Size'
         self.desc=True
         self.limit=LIMITS[2]
@@ -378,30 +480,44 @@ class LargePage:
         self.open_btn.pack(side='right')
         self.copy_btn=button(line,'Copy path',self.copy)
         self.copy_btn.pack(side='right',padx=8)
+        foot=tk.Frame(self.panel,bg=WHITE,padx=10,pady=6)
+        foot.pack(side='bottom',fill='x',pady=(8,0))
+        self.recycle_btn=button(foot,'Move to Recycle Bin',self.confirm,'#a53530',WHITE)
+        self.recycle_btn.pack(side='right')
+        self.select_btn=button(foot,'Select file',self.toggle_one)
+        self.select_btn.pack(side='right',padx=8)
+        self.clear_btn=button(foot,'Clear',self.clear)
+        self.clear_btn.pack(side='right')
+        self.chosen=label(foot,'',10,NAVY,True)
+        self.chosen.pack(side='left')
         self.path=label(self.panel,'',10,NAVY,anchor='w',justify='left')
         self.path.pack(side='bottom',fill='x',pady=(6,0))
         self.path.bind('<Configure>',lambda e:self.path.config(wraplength=max(e.width-12,100)))
-        label(self.panel,'Read-only list of file sizes. Windows, system files, OneDrive, links and inaccessible locations are excluded.',9,MUTED,anchor='w').pack(side='bottom',fill='x',pady=(8,0))
+        label(self.panel,'Select files to move to the Recycle Bin after confirmation. Protected locations and virtual disks are review-only. External devices are excluded.',9,MUTED,anchor='w').pack(side='bottom',fill='x',pady=(8,0))
         table=tk.Frame(self.panel,bg=WHITE)
         table.pack(fill='both',expand=True)
         self.keys={'Size':lambda p:p.size,'File name':lambda p:p.path.name.lower(),'Type':large_type,
                    'Drive':lambda p:p.path.drive,'Modified':lambda p:p.sig[3],'Folder':lambda p:str(p.path.parent).lower()}
-        self.tree=owner.table(table,list(zip(self.keys,[112,285,145,82,145,320])),True)
+        self.tree=owner.table(table,[('Select',105),*list(zip(self.keys,[112,285,145,82,145,320]))],True)
         for col in self.keys:
             self.tree.heading(col,command=lambda c=col:self.sort(c))
         self.tree.bind('<<TreeviewSelect>>',lambda e:self.details())
         self.tree.bind('<Double-1>',lambda e:self.explore() if self.tree.identify_row(e.y) else None)
         self.tree.bind('<Return>',lambda e:self.explore())
         self.tree.bind('<Control-c>',lambda e:self.copy())
+        self.tree.bind('<space>',lambda e:self.toggle_one())
+        self.tree.bind('<ButtonRelease-1>',lambda e:self.toggle_one() if self.tree.identify_column(e.x)=='#1' and self.tree.identify_row(e.y) else None)
         self.render()
 
     def start(self):
+        if self.recycling:return
         roots=fixed_drives()
         old=self.drive.get()
         self.drive.configure(values=['All drives']+[d[:2] for d in roots])
         if old not in self.drive['values']:self.drive.current(0)
         self.job=LargeScan()
         self.entries=[]
+        self.marked.clear()
         self.failure=''
         self.render()
         self.refresh.config(text='Stop scan',command=self.stop,state='normal')
@@ -455,13 +571,15 @@ class LargePage:
                      bg=TEAL if n==self.limit else WHITE,fg=WHITE if n==self.limit else NAVY)
         self.tree.delete(*self.tree.get_children())
         self.filtered=sorted((p for p in subset if p.size>self.limit),key=self.keys[self.sort_col],reverse=self.desc)
+        self.marked.intersection_update(self.filtered)
         self.summary.config(text=f'{len(self.filtered):,} files   •   {space(sum(p.size for p in self.filtered))} total')
         for col in self.keys:
             self.tree.heading(col,text=col+((' ▼' if self.desc else ' ▲') if col==self.sort_col else ''))
         for i,p in enumerate(self.filtered):
             try:date=datetime.fromtimestamp(p.sig[3]/1e9).strftime('%d %b %Y')
             except (OSError,OverflowError,ValueError):date='—'
-            self.tree.insert('','end',iid=str(i),values=(space(p.size),p.path.name,large_type(p),p.path.drive,date,str(p.path.parent)))
+            action='Review only' if not p.safe else '☑  Bin' if p in self.marked else '☐'
+            self.tree.insert('','end',iid=str(i),values=(action,space(p.size),p.path.name,large_type(p),p.path.drive,date,str(p.path.parent)))
             if p==old:self.tree.selection_set(str(i))
         if self.tree.selection():self.tree.yview_moveto(scroll)
         self.details()
@@ -469,7 +587,72 @@ class LargePage:
     def details(self):
         p=self.selected()
         for btn in (self.open_btn,self.copy_btn):btn.config(state='normal' if p else 'disabled')
-        self.path.config(text=str(p.path) if p else 'Select a file to see its full path. Double-click to locate it in Explorer.' if self.filtered else 'No files match these filters yet.')
+        ready=not self.recycling and not self.owner.busy and not (hasattr(self,'thread') and self.thread.is_alive())
+        self.select_btn.config(state='normal' if ready and p and p.safe else 'disabled',text='Unselect file' if p in self.marked else 'Select file')
+        self.clear_btn.config(state='normal' if ready and self.marked else 'disabled')
+        self.recycle_btn.config(state='normal' if ready and self.marked else 'disabled')
+        self.chosen.config(text=f'{len(self.marked):,} selected  •  {space(sum(q.size for q in self.marked))}')
+        self.path.config(text=(str(p.path)+('   •   Review only: protected location or virtual disk' if not p.safe else '')) if p else 'Select a file to see its full path. Double-click to locate it in Explorer.' if self.filtered else 'No files match these filters yet.')
+
+    def toggle_one(self):
+        if self.recycling or self.owner.busy or (hasattr(self,'thread') and self.thread.is_alive()):return
+        p=self.selected()
+        if not p or not p.safe:return
+        self.marked.symmetric_difference_update({p})
+        self.render()
+
+    def clear(self):
+        if self.recycling:return
+        self.marked.clear()
+        self.render()
+
+    def confirm(self):
+        if self.recycling or self.owner.busy or not self.marked or (hasattr(self,'thread') and self.thread.is_alive()):return
+        plan=sorted(self.marked,key=lambda p:str(p.path).lower())
+        if any(not p.safe for p in plan):return
+        paths='\n'.join(str(p.path) for p in plan[:12])
+        if len(plan)>12:paths+=f'\n...and {len(plan)-12:,} more files'
+        prompt=f'Move {len(plan):,} selected large files ({space(sum(p.size for p in plan))}) to the Windows Recycle Bin?\n\n{paths}\n\nThese files will be moved even if no duplicate exists. Review the paths and keep backups. Windows can refuse files that are too large for its Recycle Bin. Continue?'
+        if not messagebox.askyesno('Review selected large files',prompt,default='no',icon='warning',parent=self.owner.r):return
+        self.recycling=True
+        self.recycle_stop=False
+        self.owner.dup_tab.config(state='disabled')
+        self.owner.big_tab.config(state='disabled')
+        self.refresh.config(text='Stop moving',command=lambda:setattr(self,'recycle_stop',True))
+        self.details()
+        def worker():
+            done=[]
+            problem=''
+            for p in plan:
+                if self.recycle_stop:break
+                try:recycle_large(p)
+                except Exception as err:
+                    problem=f'{p.path}\n{err}'
+                    break
+                done.append(p)
+            self.recycle_events.put((done,problem))
+        threading.Thread(target=worker,daemon=False).start()
+        self.panel.after(100,self.poll_recycle)
+
+    def poll_recycle(self):
+        try:done,problem=self.recycle_events.get_nowait()
+        except queue.Empty:
+            self.panel.after(100,self.poll_recycle)
+            return
+        self.recycling=False
+        self.entries=[p for p in self.entries if p not in done]
+        if self.job:self.job.files=[p for p in self.job.files if p not in done]
+        self.marked.clear()
+        self.owner.dup_tab.config(state='normal')
+        self.owner.big_tab.config(state='normal')
+        self.refresh.config(text='Scan drives again',command=self.start,state='normal')
+        self.render()
+        text=f'{len(done):,} files moved to the Recycle Bin.'
+        if problem:text+='\nStopped. Review this file before retrying:\n'+problem
+        if self.recycle_stop:text+='\nStopped at your request.'
+        text+='\nReview the Recycle Bin before emptying it to free disk space.'
+        self.status.config(text=f'{len(done):,} files recycled'+(' • Stopped' if problem or self.recycle_stop else ''))
+        messagebox.showinfo('Large files',text,parent=self.owner.r)
 
     def copy(self):
         p=self.selected()
@@ -497,7 +680,7 @@ class Window:
         self.busy=None
         self.groups=[]
         self.marked=set()
-        self.roots=DEFAULT
+        self.roots=scan_drives()
         self.current=None
         self.visible=[]
         self.preview_id=0
@@ -523,6 +706,11 @@ class Window:
         self.scanbtn.pack(side='right')
         self.folderbtn=button(self.dup_actions,'Choose folders',self.folders)
         self.folderbtn.pack(side='right',padx=10)
+        self.wholebtn=button(self.dup_actions,'Whole PC',self.whole_pc)
+        self.wholebtn.pack(side='right')
+        self.reportbtn=button(self.dup_actions,'Scan report',self.scan_report)
+        self.reportbtn.pack(side='right',padx=8)
+        self.reportbtn.config(state='disabled')
         self.large=LargePage(self,top)
         self.duplicate_panel=tk.Frame(self.r,bg=BG)
         r=self.duplicate_panel
@@ -594,7 +782,7 @@ class Window:
         dialog.geometry('700x470')
         dialog.transient(self.r)
         dialog.configure(bg=BG,padx=16,pady=14)
-        label(dialog,'FileMatch 1.0.1   /   Windows x64',14,NAVY,True).pack(anchor='w')
+        label(dialog,'FileMatch 1.0.2   /   Windows x64',14,NAVY,True).pack(anchor='w')
         label(dialog,'by Harsh Trivedi',10,MUTED).pack(anchor='w',pady=(4,0))
         label(dialog,'Runs locally. Review the paths before moving copies to the Recycle Bin.',10,MUTED).pack(anchor='w',pady=(4,12))
         from tkinter.scrolledtext import ScrolledText
@@ -606,7 +794,7 @@ class Window:
         txt.configure(state='disabled')
 
     def switch(self,large):
-        if self.busy=='clean':return
+        if self.busy=='clean' or self.large.recycling:return
         for tab,active in ((self.dup_tab,not large),(self.big_tab,large)):
             tab.configure(bg=TEAL if active else '#2d475e',fg=WHITE)
         if large:
@@ -622,9 +810,9 @@ class Window:
             self.duplicate_panel.pack(fill='both',expand=True)
             if not self.started:
                 self.started=True
-                self.status.config(text='Find exact duplicates in your personal folders')
-                self.pic.config(text='Choose folders to review the search locations, or click Scan to use the defaults.')
-                self.note.config(text='Default locations include Pictures, Documents, Downloads, Desktop, Videos and Music where available. No files are selected automatically.')
+                self.status.config(text='Find exact duplicates across your internal drives')
+                self.pic.config(text='Scan checks your internal drives, including subfolders. Choose folders to limit the search.')
+                self.note.config(text='All names, file types and subfolders are compared. External devices are excluded. Protected copies are review-only. No files are selected automatically.')
                 self.scanbtn.config(text='Scan')
                 self.update_count()
                 self.details()
@@ -651,11 +839,14 @@ class Window:
         box=tk.Listbox(win,width=65,height=10,font=(FONT,10),bd=0,selectmode='extended')
         box.pack(pady=12)
         if self.roots:box.insert('end',*map(str,self.roots))
-        label(win,'Scans local photos, documents, video, audio, books, archives and installers.',9,MUTED).pack(anchor='w',pady=(0,12))
-        label(win,'Skips hidden files, OneDrive, links and common app folders. EXE files are checked only in downloads.',9,MUTED).pack(anchor='w',pady=(0,12))
+        label(win,'Compares all file types and nested folders, regardless of name or extension.',9,MUTED).pack(anchor='w',pady=(0,12))
+        label(win,'Internal drives only. Cloud placeholders and links are skipped. Protected copies are review-only. See Scan report.',9,MUTED).pack(anchor='w',pady=(0,12))
         def add():
             d=filedialog.askdirectory(parent=win)
-            if d and str(Path(d)) not in box.get(0,'end'):box.insert('end',str(Path(d)))
+            if d:
+                if not internal_drive(Path(d).anchor):
+                    return messagebox.showinfo('Scan folders','Choose a folder on an internal drive. External and network devices are excluded.',parent=win)
+                if str(Path(d)) not in box.get(0,'end'):box.insert('end',str(Path(d)))
         def remove():
             for i in reversed(box.curselection()):box.delete(i)
         def reset():
@@ -666,14 +857,33 @@ class Window:
             self.roots=list(map(Path,box.get(0,'end')))
             win.destroy()
             self.scan()
-        for name,fn in [('Add folder',add),('Remove',remove),('Defaults',reset)]:
+        for name,fn in [('Add folder',add),('Remove',remove),('Personal folders',reset)]:
             button(win,name,fn).pack(side='left',padx=(0,8))
         button(win,'Scan now',apply,TEAL,WHITE).pack(side='right')
+
+    def whole_pc(self):
+        if self.busy:return
+        roots=scan_drives()
+        if not roots:return messagebox.showinfo('Whole PC','No internal drives could be verified. External and network devices are excluded.',parent=self.r)
+        self.roots=roots
+        self.scan()
+
+    def scan_report(self):
+        if self.busy or not hasattr(self,'job'):return
+        dialog=tk.Toplevel(self.r)
+        dialog.title('FileMatch scan report')
+        dialog.geometry('850x600')
+        dialog.transient(self.r)
+        from tkinter.scrolledtext import ScrolledText
+        txt=ScrolledText(dialog,wrap='word',font=(FONT,10),padx=12,pady=12)
+        txt.pack(fill='both',expand=True)
+        txt.insert('1.0',self.job.report())
+        txt.configure(state='disabled')
 
     def lock(self,mode):
         self.busy=mode
         self.big_tab.config(state='disabled' if mode=='clean' else 'normal')
-        for b in (self.folderbtn,self.allbtn,self.clearbtn):b.configure(state='disabled' if mode else 'normal')
+        for b in (self.folderbtn,self.wholebtn,self.allbtn,self.clearbtn,self.reportbtn):b.configure(state='disabled' if mode else 'normal')
         self.kind.configure(state='disabled' if mode else 'readonly')
         self.scope.configure(state='disabled' if mode else 'readonly')
         self.scanbtn.configure(text='Stop' if mode else 'Scan again',command=self.stop if mode else self.scan,state='normal')
@@ -681,6 +891,9 @@ class Window:
         self.details()
 
     def close(self):
+        if self.large.recycling:
+            self.large.recycle_stop=True
+            return
         if self.busy=='clean':
             self.stop()
             return
@@ -695,10 +908,12 @@ class Window:
     def scan(self):
         self.groups=[]
         if not self.roots:return self.folders()
+        self.kind.current(0)
+        self.scope.current(0)
         self.job=Scan()
         self.filter()
         self.lock('scan')
-        self.note.config(text='Comparing file size, SHA-256 and every byte. All checks run on this computer.')
+        self.note.config(text='Deep scan of selected folders and subfolders. All file types. Protected copies are review-only. Large videos may take time; Stop cancels between data chunks.')
         self.status.config(text='Looking for files…')
         def work():
             try:
@@ -730,7 +945,8 @@ class Window:
                     self.groups=self.job.groups
                     extras=[p for h,ps in self.groups for p in ps[1:]]
                     self.status.config(text=f'{self.job.count:,} files checked     •     {len(self.groups):,} groups     •     {len(extras):,} extra copies     •     {space(sum(p.size for p in extras))} total')
-                    self.note.config(text=f'Select all extras includes every scanned type and folder. Select shown uses your filters. Changing filters clears the selection.   Skipped: {self.job.skipped+self.job.links}')
+                    protected=sum(not p.safe for _,ps in self.groups for p in ps[1:])
+                    self.note.config(text=f'Select all extras selects eligible copies across all groups. Protected copies are review-only: {protected:,}. Skipped entries: {self.job.skipped+self.job.links:,}. See Scan report.')
                     self.filter()
             elif kind=='clean':
                 count,problem=data
@@ -797,7 +1013,7 @@ class Window:
         results=self.previews
         def decode():
             try:
-                current(p)
+                current(p,for_scan=True)
                 with Image.open(p.path,formats=['JPEG','PNG','WEBP','BMP','GIF','TIFF','AVIF']) as im:
                     if im.width*im.height>80000000:raise ValueError('Large preview')
                     im.thumbnail(size)
@@ -811,7 +1027,7 @@ class Window:
         ps=self.groups[self.current][1]
         for j,p in enumerate(ps):
             tag='saved' if not j else 'picked' if p in self.marked else ''
-            action='Keep' if not j else 'Outside' if not self.allowed(ps[0],p) else '☑  Bin' if p in self.marked else '☐  Extra'
+            action='Keep' if not j else 'Review only' if not p.safe else 'Outside' if not self.allowed(ps[0],p) else '☑  Bin' if p in self.marked else '☐  Extra'
             date=datetime.fromtimestamp(p.sig[3]/1e9).strftime('%d %b %Y')
             self.files.item(str(j),values=(action,p.path.name,date,str(p.path.parent)),tags=(tag,))
         self.details()
@@ -823,11 +1039,11 @@ class Window:
     def details(self):
         p=self.selected()
         active=p and not self.busy
-        allowed=active and p!=self.groups[self.current][1][0] and self.allowed(self.groups[self.current][1][0],p)
+        allowed=active and p.safe and p!=self.groups[self.current][1][0] and self.allowed(self.groups[self.current][1][0],p)
         self.toggle.configure(state='normal' if allowed else 'disabled',text='Unselect copy' if p in self.marked else 'Select copy')
         self.keep.configure(state='normal' if active and p!=self.groups[self.current][1][0] else 'disabled')
         self.show.configure(state='normal' if active else 'disabled')
-        self.path.config(text=str(p.path) if p else '')
+        self.path.config(text=(str(p.path)+('   •   Review only: protected or read-only location' if not p.safe else '')) if p else '')
 
     def click(self,e):
         if self.files.identify_column(e.x)=='#1' and self.files.identify_row(e.y):self.toggle_one()
@@ -837,7 +1053,7 @@ class Window:
         p=self.selected()
         if not p:return
         keeper=self.groups[self.current][1][0]
-        if p==keeper or not self.allowed(keeper,p):return
+        if p==keeper or not p.safe or not self.allowed(keeper,p):return
         self.marked.symmetric_difference_update({p})
         self.update_count()
         self.rows()
@@ -851,8 +1067,8 @@ class Window:
         ps.remove(p)
         ps.insert(0,p)
         marked=self.marked.difference([p])
-        if swap:marked.add(old)
-        marked.intersection_update(q for _,group in self.groups for q in group[1:] if self.allowed(group[0],q))
+        if swap and old.safe:marked.add(old)
+        marked.intersection_update(q for _,group in self.groups for q in group[1:] if q.safe and self.allowed(group[0],q))
         self.filter(self.current)
         self.marked=marked
         self.update_count()
@@ -872,7 +1088,7 @@ class Window:
 
     def select_shown(self):
         if self.busy:return
-        self.marked={p for _,ps in self.visible for p in ps}
+        self.marked={p for _,ps in self.visible for p in ps if p.safe}
         self.update_count()
         self.rows()
 
@@ -892,7 +1108,7 @@ class Window:
 
     def confirm(self):
         if self.busy or not self.marked:return
-        plan=[(h,ps[0],p) for h,ps in self.groups for p in ps[1:] if p in self.marked and self.allowed(ps[0],p)]
+        plan=[(h,ps[0],p) for h,ps in self.groups for p in ps[1:] if p in self.marked and p.safe and self.allowed(ps[0],p)]
         if not plan or len(plan)!=len(self.marked):return
         total=space(sum(p.size for _,_,p in plan))
         prompt=f'Move {len(plan):,} extra copies ({total}) to the Windows Recycle Bin?\n\nView: {self.kind.get()} • {self.scope.get()}\nOne verified copy will stay in each group. Moving files can affect backups, projects or synced folders.\n\nReview the selected paths first. Continue?'
