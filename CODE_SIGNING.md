@@ -2,8 +2,9 @@
 
 ## Status
 
-The current public EXE is unsigned. This project is applying to SignPath
-Foundation. Approval, integration and a signed release are pending.
+The current public EXE is unsigned. The application to SignPath Foundation
+has been submitted through its official form, which displayed a submission
+confirmation. Approval, integration and a signed release are pending.
 
 If accepted, the planned attribution is
 “Free code signing provided by [SignPath.io](https://signpath.io/),
