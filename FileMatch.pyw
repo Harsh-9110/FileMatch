@@ -22,6 +22,22 @@ IGNORE = set('windows|program files|program files (x86)|programdata|appdata|syst
 UNSAFE = 0x441406  # hidden, system, reparse, offline, recall-on-access
 SCAN_UNSAFE = 0x441400  # Links and cloud placeholders; hidden/system files may be read.
 VIRTUAL_DISKS={'.vhd','.vhdx','.vdi','.vmdk','.qcow','.qcow2'}
+IGNORE.update({'boot','efi','system32','syswow64','winsxs','systemapps','systemresources',
+               'msocache','config.msi','perflogs','installer','programfiles','drivers','driverstore'})
+SYSTEM_SUFFIXES={'.sys','.efi','.dll','.ocx','.drv','.cpl','.mui','.cat','.inf','.msu','.wim','.esd','.scr'}
+SYSTEM_NAMES={'bootmgr','bootmgr.efi','ntldr','ntdetect.com','boot.ini','bcd','bootsect.bak',
+              'ntuser.dat','usrclass.dat','desktop.ini','ntuser.ini','pagefile.sys','swapfile.sys','hiberfil.sys'}
+SYSTEM_ROOTS=tuple(Path(os.environ[name]) for name in ('SystemRoot','ProgramFiles','ProgramFiles(x86)','ProgramData') if os.environ.get(name))
+
+def protected_file(path):
+    return (path.name.lower() in SYSTEM_NAMES or path.suffix.lower() in SYSTEM_SUFFIXES | VIRTUAL_DISKS
+            or path.name.startswith(('~$','.','$')))
+
+def cleanup_allowed(path):
+    # Re-check the resolved Windows path, including short (8.3) aliases, at cleanup time.
+    if protected_file(path) or not folder_ok(path.parent):return False
+    real=path.resolve(strict=True)
+    return not protected_file(real) and folder_ok(real.parent)
 HOME = Path.home()
 PICS = HOME/'Pictures'
 DEFAULT = [p for p in [HOME/'Pictures', HOME/'Desktop', HOME/'Downloads', HOME/'Documents', HOME/'Videos', HOME/'Music'] if p.is_dir()]
@@ -35,6 +51,7 @@ def space(n):
 def folder_ok(path):
     if not path.is_absolute() or not internal_drive(path.anchor):
         return False
+    if any(path.is_relative_to(root) for root in SYSTEM_ROOTS):return False
     for part in (path,*path.parents):
         if part.name and (part.name.lower() in IGNORE or part.name.lower().startswith(('onedrive','$','.')) or part.lstat().st_file_attributes & UNSAFE):
             return False
@@ -108,6 +125,15 @@ def scan_drives():
     roots=[Path(chr(65+i)+':'+os.sep) for i in range(26) if mask & (1<<i)]
     return [d for d in roots if internal_drive(d)]
 
+def compact_roots(paths):
+    roots=[]
+    for path in paths:
+        p=Path(os.path.abspath(path))
+        if any(r==p or r in p.parents for r in roots):continue
+        roots=[r for r in roots if p not in r.parents]
+        roots.append(p)
+    return roots
+
 class LargeScan:
     # Enumerate metadata only. Never add these records to the duplicate cleanup plan.
     def __init__(self):
@@ -119,8 +145,10 @@ class LargeScan:
     def run(self,roots):
         seen=set()
         skipped={'$recycle.bin','system volume information','recovery','windows','$windows.~bt','$windows.~ws'}
-        for root in roots:
-            if not internal_drive(Path(root).anchor):
+        for root in compact_roots(roots):
+            try:valid=scan_folder_ok(root)
+            except OSError:valid=False
+            if not valid:
                 self.errors+=1
                 continue
             self.drive=os.path.splitdrive(str(root))[0]
@@ -130,8 +158,8 @@ class LargeScan:
                 if self.stop:return
                 folder=pending.pop()
                 try:
-                    try:recycle_folder=folder_ok(Path(folder))
-                    except OSError:recycle_folder=False
+                    if os.lstat(folder).st_file_attributes & SCAN_UNSAFE:continue
+                    recycle_folder=None
                     with os.scandir(folder) as entries:
                         for e in entries:
                             if self.stop:return
@@ -147,13 +175,16 @@ class LargeScan:
                                 if not stat.S_ISREG(s.st_mode) or s.st_file_attributes & 4:continue
                                 self.count+=1
                                 if s.st_size<=LIMITS[0]:continue
+                                if recycle_folder is None:
+                                    try:recycle_folder=folder_ok(Path(folder))
+                                    except OSError:recycle_folder=False
                                 path=Path(e.path)
                                 info=path.lstat()
                                 if info.st_file_attributes & 0x441404 or info.st_size<=LIMITS[0] or not stat.S_ISREG(info.st_mode):continue
                                 key=(info.st_dev,info.st_ino) if info.st_ino else path
                                 if key in seen:continue
                                 seen.add(key)
-                                self.files.append(File(path,signature(info),safe=recycle_folder and not bool(info.st_file_attributes & (UNSAFE|1)) and info.st_nlink==1 and path.suffix.lower() not in VIRTUAL_DISKS))
+                                self.files.append(File(path,signature(info),safe=recycle_folder and not bool(info.st_file_attributes & (UNSAFE|1)) and info.st_nlink==1 and not protected_file(path)))
                             except OSError:self.errors+=1
                 except OSError:self.errors+=1
         self.files.sort(key=lambda p:p.size,reverse=True)
@@ -212,7 +243,7 @@ class Scan:
     def report(self):
         state='Stopped before completion' if self.stop else 'Finished'
         text=[state,'','Selected folders (including subfolders):',*map(str,self.roots),
-              '',f'Eligible files found: {self.count:,}',f'Exact duplicate groups: {len(self.groups):,}',
+              '',f'Nonempty files found: {self.count:,}',f'Exact duplicate groups: {len(self.groups):,}',
               '', 'Files found by type:']
         text.extend(f'{name}: {count:,}' for name,count in sorted(self.types.items()))
         text+=['','Skipped entries (a skipped folder can contain many files):']
@@ -233,83 +264,194 @@ class Scan:
         return '\n'.join(text)
 
     def run(self,roots):
-        self.roots=[Path(os.path.abspath(p)) for p in roots]
-        sizes=defaultdict(list)
-        seen=set()
-        seen_files=set()
-        pending=list(self.roots)
-        while pending:
-            if self.stop:return
-            folder=pending.pop()
-            if folder in seen:continue
-            seen.add(folder)
+        self.roots=compact_roots(roots)
+        sizes={}
+        for root in self.roots:
             try:
-                if not scan_folder_ok(folder):
-                    self.skip('External, network, unverified drive, cloud placeholder or linked folder',folder)
+                if not scan_folder_ok(root):
+                    self.skip('External, network, unverified drive, cloud placeholder or linked folder',root)
                     continue
-                try:recycle_folder=folder_ok(folder)
-                except OSError:recycle_folder=False
-                self.status=f'Looking in {str(folder)[-100:]}'
-                with os.scandir(folder) as entries:
-                    for entry in entries:
-                        if self.stop:return
-                        try:
-                            name=entry.name.lower()
-                            if entry.is_dir(follow_symlinks=False):
-                                if name not in ('$recycle.bin','system volume information') and not entry.stat(follow_symlinks=False).st_file_attributes & SCAN_UNSAFE:
-                                    pending.append(Path(entry.path))
-                                else:self.skip('Recycle Bin, volume metadata, cloud placeholder or linked folder',entry.path)
-                            else:
-                                p=Path(entry.path)
-                                if p in seen_files:continue
-                                seen_files.add(p)
-                                s=p.lstat()
-                                if not stat.S_ISREG(s.st_mode) or s.st_size==0 or s.st_file_attributes & SCAN_UNSAFE:
-                                    self.skip('Empty, non-regular, cloud placeholder or linked file',p)
-                                    continue
-                                if s.st_nlink!=1:
-                                    self.skip('Hard-linked file',p,linked=True)
-                                    continue
-                                record=File(p,signature(s),safe=recycle_folder and not name.startswith(('~$','.')) and not bool(s.st_file_attributes & (UNSAFE|1)) and p.suffix.lower() not in VIRTUAL_DISKS)
-                                sizes[s.st_size].append(record)
-                                self.types[category(record)]+=1
-                                self.count+=1
-                                if self.count%100==0:self.status=f'Found {self.count:,} files…'
-                        except OSError as e:self.skip(f'Cannot inspect entry ({type(e).__name__})',entry.path)
-            except OSError as e:self.skip(f'Cannot read folder ({type(e).__name__})',folder)
-        candidates=[p for group in sizes.values() if len(group)>1 for p in group]
-        hashes=defaultdict(list)
-        for i,p in enumerate(candidates,1):
-            if self.stop:return
-            self.status=f'Checking contents   {i:,} / {len(candidates):,}   •   {p.path.name[:60]} ({space(p.size)})'
-            try:
-                current(p,for_scan=True)
-                with p.path.open('rb') as f:h=digest(f,lambda:self.stop)
-                hashes[h].append(p)
-            except InterruptedError:return
-            except OSError as e:self.skip(f'Cannot compare file ({type(e).__name__})',p.path)
-        matches=[(h,sorted(ps,key=priority)) for h,ps in hashes.items() if len(ps)>1]
-        for i,(h,ps) in enumerate(matches,1):
-            if self.stop:return
-            self.status=f'Comparing every byte   {i:,} / {len(matches):,} groups'
-            verified=[ps[0]]
-            try:
-                current(ps[0],for_scan=True)
-                with ps[0].path.open('rb') as f:
-                    for p in ps[1:]:
-                        if self.stop:return
-                        try:
-                            current(p,for_scan=True)
-                            with p.path.open('rb') as g:
-                                if p.sig[:2]!=ps[0].sig[:2] and equal(f,g,lambda:self.stop):verified.append(p)
-                                else:self.skip('File changed or not an independent exact copy',p.path)
-                        except InterruptedError:return
-                        except OSError as e:self.skip(f'Cannot verify file ({type(e).__name__})',p.path)
+                pending=[(str(root),folder_ok(root))]
             except OSError as e:
-                self.skip(f'Cannot verify original ({type(e).__name__})',ps[0].path)
+                self.skip(f'Cannot read folder ({type(e).__name__})',root)
                 continue
-            if len(verified)>1:self.groups.append((h,verified))
+            while pending:
+                if self.stop:return
+                folder,safe=pending.pop()
+                try:
+                    # Check each directory on descent, not its entire ancestry for every file.
+                    attrs=os.lstat(folder).st_file_attributes
+                    if attrs & SCAN_UNSAFE:
+                        self.skip('Linked folder or cloud placeholder',folder)
+                        continue
+                    safe=safe and not (attrs & UNSAFE)
+                    self.status=f'Found {self.count:,} files   •   {folder[-72:]}'
+                    with os.scandir(folder) as entries:
+                        for entry in entries:
+                            if self.stop:return
+                            try:
+                                s=entry.stat(follow_symlinks=False)
+                                attrs=s.st_file_attributes
+                                if attrs & SCAN_UNSAFE:
+                                    self.skip('Link or cloud placeholder',entry.path)
+                                    continue
+                                if stat.S_ISDIR(s.st_mode):
+                                    name=entry.name.lower()
+                                    if name in ('$recycle.bin','system volume information'):
+                                        self.skip('Recycle Bin or volume metadata',entry.path)
+                                    else:
+                                        pending.append((entry.path,safe and name not in IGNORE and not name.startswith(('onedrive','$','.'))))
+                                    continue
+                                if not stat.S_ISREG(s.st_mode) or not s.st_size:
+                                    self.skip('Empty or non-regular file',entry.path)
+                                    continue
+                                # Windows directory entries already include size and time. Delay
+                                # opening files and querying their IDs until another size matches.
+                                suffix=os.path.splitext(entry.name)[1].lower()
+                                item=(entry.path,s.st_mtime_ns,safe and not entry.name.startswith(('~$','.')) and suffix not in VIRTUAL_DISKS)
+                                sizes.setdefault(s.st_size,[]).append(item)
+                                self.types[TYPES.get(suffix,'Other')]+=1
+                                self.count+=1
+                            except OSError as e:self.skip(f'Cannot inspect entry ({type(e).__name__})',entry.path)
+                except OSError as e:self.skip(f'Cannot read folder ({type(e).__name__})',folder)
+        total=sum(len(items) for items in sizes.values() if len(items)>1)
+        done=0
+        for size in sorted(sizes,reverse=True):
+            if self.stop:return
+            items=sizes.pop(size)
+            if len(items)<2:continue
+            self.status=f'Comparing {done:,} / {total:,} files   •   {space(size)} each'
+            try:
+                self.compare_size(size,items)
+            except InterruptedError:
+                if self.stop:return
+                raise
+            done+=len(items)
         self.groups.sort(key=lambda x:x[1][0].size*(len(x[1])-1),reverse=True)
+
+    def candidate(self,item,size):
+        path,mtime,safe=item
+        s=os.lstat(path)
+        if s.st_nlink!=1:
+            self.skip('Hard-linked file',path,linked=True)
+            return None
+        if (s.st_file_attributes & SCAN_UNSAFE or not stat.S_ISREG(s.st_mode)
+                or s.st_size!=size or s.st_mtime_ns!=mtime):
+            raise OSError('Changed since enumeration')
+        path=Path(path)
+        return File(path,signature(s),safe and not bool(s.st_file_attributes & (UNSAFE|1)) and not protected_file(path))
+
+    def record(self,h,files):
+        if len(files)>1:
+            self.groups.append((h,sorted(files,key=priority)))
+
+    def compare_size(self,size,items):
+        # Group small files directly by their bytes. Bound memory even when a
+        # single size occurs many thousands of times.
+        small=size<=131072 and size*len(items)<=16*1024*1024
+        bins=defaultdict(list)
+        ids=set()
+        for item in items:
+            if self.stop:raise InterruptedError
+            try:
+                p=self.candidate(item,size)
+                if p is None:continue
+                if p.sig[:2] in ids:
+                    self.skip('Repeated file identity',p.path,linked=True)
+                    continue
+                ids.add(p.sig[:2])
+                if small:
+                    with p.path.open('rb') as f:
+                        data=f.read(size+1)
+                        if len(data)!=size or signature(os.fstat(f.fileno()))!=p.sig:raise OSError('File changed')
+                    bins[data].append(p)
+                elif size>=4*1024*1024:
+                    # Samples can rule out a match, never prove one.
+                    with p.path.open('rb') as f:
+                        sample=hashlib.sha256()
+                        for pos in (0,size//2,size-16384):
+                            f.seek(pos)
+                            sample.update(f.read(16384))
+                    bins[sample.digest()].append(p)
+                else:bins[None].append(p)
+            except OSError as e:self.skip(f'Cannot compare file ({type(e).__name__})',item[0])
+        for key,ps in bins.items():
+            if self.stop:raise InterruptedError
+            if len(ps)<2:continue
+            if small:self.record(hashlib.sha256(key).digest(),ps)
+            elif len(ps)<=16:self.stream_group(ps)
+            else:self.crowded_group(ps)
+
+    def stream_group(self,ps):
+        # Split on exact block contents. Each surviving branch inherits the
+        # hash of its common prefix, so no second full video read is needed.
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            handles={}
+            for p in ps:
+                try:handles[p]=stack.enter_context(p.path.open('rb'))
+                except OSError as e:self.skip(f'Cannot open file ({type(e).__name__})',p.path)
+            active=[(list(handles),hashlib.sha256())]
+            size=ps[0].size
+            for offset in range(0,size,1024*1024):
+                if not active:return
+                if size>=64*1024*1024:
+                    self.status=f'Verifying {len(ps)} files   •   {space(offset)} of {space(size)} each   •   {ps[0].path.name[:36]}'
+                length=min(1024*1024,size-offset)
+                following=[]
+                for group,prefix in active:
+                    blocks=defaultdict(list)
+                    for p in group:
+                        if self.stop:raise InterruptedError
+                        try:
+                            block=handles[p].read(length)
+                            if len(block)!=length:raise OSError('Short read')
+                            blocks[block].append(p)
+                        except OSError as e:self.skip(f'Cannot read file ({type(e).__name__})',p.path)
+                    for data,part in blocks.items():
+                        if len(part)<2:continue
+                        h=prefix.copy()
+                        h.update(data)
+                        following.append((part,h))
+                active=following
+            for group,h in active:
+                verified=[]
+                for p in group:
+                    try:
+                        if signature(os.fstat(handles[p].fileno()))!=p.sig:raise OSError('File changed')
+                        verified.append(p)
+                    except OSError:self.skip('File changed during comparison',p.path)
+                self.record(h.digest(),verified)
+
+    def crowded_group(self,ps):
+        # Bound simultaneous open handles for unusually large sets.
+        buckets=defaultdict(list)
+        for p in ps:
+            if self.stop:raise InterruptedError
+            try:
+                with p.path.open('rb') as f:
+                    h=digest(f,lambda:self.stop)
+                    if signature(os.fstat(f.fileno()))!=p.sig:raise OSError('File changed')
+                buckets[h].append(p)
+            except InterruptedError:raise
+            except OSError:self.skip('Cannot read file',p.path)
+        for h,group in buckets.items():
+            if len(group)<2:continue
+            verified=[]
+            for p in group:
+                if self.stop:raise InterruptedError
+                try:
+                    if signature(p.path.lstat())!=p.sig:raise OSError('Changed')
+                    if not verified:verified.append(p)
+                    else:
+                        with verified[0].path.open('rb') as f,p.path.open('rb') as g:
+                            if equal(f,g,lambda:self.stop):verified.append(p)
+                            else:self.skip('Content changed',p.path)
+                except InterruptedError:raise
+                except OSError:self.skip('Cannot verify copy',p.path)
+            self.record(h,verified)
+
+
 # Ask the Windows shell to recycle one file. No unlink/delete fallback.
 from ctypes import c_void_p as Ptr, c_uint as UInt, c_long as HR, byref, WINFUNCTYPE
 from uuid import UUID
@@ -358,6 +500,9 @@ class RecycleGuard:
 
 
 def recycle(path):
+    s=path.lstat()
+    if not cleanup_allowed(path) or s.st_file_attributes & (UNSAFE|1) or s.st_nlink!=1 or not stat.S_ISREG(s.st_mode):
+        raise OSError('Protected file')
     guard=RecycleGuard()
     ole=ctypes.windll.ole32
     shell=ctypes.windll.shell32
@@ -382,7 +527,7 @@ def recycle(path):
         ole.CoUninitialize()
 
 def clean_one(h,keep,extra,action=recycle):
-    if not extra.safe or extra.path.suffix.lower() in VIRTUAL_DISKS:raise OSError('This copy is review-only and cannot be recycled by FileMatch')
+    if not extra.safe or not cleanup_allowed(extra.path):raise OSError('This copy is review-only and cannot be recycled by FileMatch')
     if keep.path==extra.path or keep.sig[:2]==extra.sig[:2] or keep.size!=extra.size:
         raise OSError('No independent original')
     current(keep,for_scan=True)
@@ -395,7 +540,7 @@ def clean_one(h,keep,extra,action=recycle):
             if digest(original)!=h or not equal(original,copy):
                 raise OSError('Content changed')
         current(keep,for_scan=True)
-        current(extra)
+        if current(extra).st_file_attributes & 1 or not cleanup_allowed(extra.path):raise OSError('Protected file')
         try:
             action(extra.path)
         except Exception:
@@ -408,7 +553,7 @@ def clean_one(h,keep,extra,action=recycle):
             raise
 
 def recycle_large(p,action=recycle):
-    if not p.safe or p.path.suffix.lower() in VIRTUAL_DISKS:
+    if not p.safe or not cleanup_allowed(p.path):
         raise OSError('Protected files and virtual disks are review-only')
     if current(p).st_file_attributes & 1:raise OSError('Read-only file')
     action(p.path)
@@ -443,6 +588,12 @@ class LargePage:
         self.owner=owner
         self.panel=tk.Frame(owner.r,bg=BG,padx=18,pady=12)
         self.actions=tk.Frame(bar,bg=NAVY)
+        self.roots=None
+        self.restart=False
+        self.whole=button(self.actions,'Whole PC',self.whole_pc)
+        self.whole.pack(side='left')
+        self.pick=button(self.actions,'Choose folders',lambda:owner.folders(True))
+        self.pick.pack(side='left',padx=8)
         self.refresh=button(self.actions,'Scan drives',self.start,TEAL,WHITE)
         self.refresh.pack(side='right')
         self.job=None
@@ -511,42 +662,61 @@ class LargePage:
         self.tree.bind('<ButtonRelease-1>',lambda e:self.toggle_one() if self.tree.identify_column(e.x)=='#1' and self.tree.identify_row(e.y) else None)
         self.render()
 
+    def whole_pc(self):
+        if self.recycling:return
+        self.roots=None
+        self.start()
+
     def start(self):
         if self.recycling:return
-        roots=fixed_drives()
-        old=self.drive.get()
-        self.drive.configure(values=['All drives']+[d[:2] for d in roots])
-        if old not in self.drive['values']:self.drive.current(0)
+        if getattr(self,'thread',None) and self.thread.is_alive():
+            self.restart=True
+            self.stop()
+            return
+        self.whole.config(state='disabled')
+        self.restart=False
+        roots=self.roots or fixed_drives()
+        self.drive.configure(values=['All drives']+list(dict.fromkeys(str(d)[:2] for d in roots)))
+        self.drive.current(0)
+        self.kind.current(0)
         self.job=LargeScan()
         self.entries=[]
         self.marked.clear()
         self.failure=''
         self.render()
         self.refresh.config(text='Stop scan',command=self.stop,state='normal')
-        self.status.config(text='Checking local drives…')
+        self.status.config(text='Checking selected folders…' if self.roots else 'Checking local drives…')
         def worker():
             try:self.job.run(roots[::-1])
             except Exception as err:self.failure=str(err)
         self.thread=threading.Thread(target=worker,daemon=True)
         self.thread.start()
-        self.panel.after(250,self.poll)
+        self.panel.after(250,self.poll,self.job)
 
     def stop(self):
         self.job.stop=True
         self.refresh.config(state='disabled')
 
-    def poll(self):
+    def poll(self,job):
+        if job is not self.job:return
         running=self.thread.is_alive()
+        if not running and self.restart:
+            self.restart=False
+            self.start()
+            return
         if len(self.entries)!=len(self.job.files) or not running:
             self.entries=list(self.job.files)
             self.render()
         if running:
             self.status.config(text=f'Checking {self.job.drive}   •   {self.job.count:,} files scanned')
-            self.panel.after(800,self.poll)
+            self.panel.after(250 if self.restart else 800,self.poll,job)
         else:
             state='Partial scan' if self.job.stop or self.failure else 'Scan complete'
+            if self.roots:state+=f' ({len(self.roots)} selected)'
             self.status.config(text=f'{state}   •   {self.job.count:,} files checked   •   {self.job.errors:,} unavailable')
-            self.refresh.config(text='Scan drives again',command=self.start,state='normal')
+            self.whole.config(state='normal')
+            self.pick.config(state='normal')
+            self.refresh.config(text='Scan folders again' if self.roots else 'Scan drives again',command=self.start,state='normal')
             if self.failure:messagebox.showerror('Drive scan stopped',self.failure,parent=self.owner.r)
 
     def choose(self,value):
@@ -617,6 +787,8 @@ class LargePage:
         prompt=f'Move {len(plan):,} selected large files ({space(sum(p.size for p in plan))}) to the Windows Recycle Bin?\n\n{paths}\n\nThese files will be moved even if no duplicate exists. Review the paths and keep backups. Windows can refuse files that are too large for its Recycle Bin. Continue?'
         if not messagebox.askyesno('Review selected large files',prompt,default='no',icon='warning',parent=self.owner.r):return
         self.recycling=True
+        self.whole.config(state='disabled')
+        self.pick.config(state='disabled')
         self.recycle_stop=False
         self.owner.dup_tab.config(state='disabled')
         self.owner.big_tab.config(state='disabled')
@@ -647,7 +819,9 @@ class LargePage:
         self.marked.clear()
         self.owner.dup_tab.config(state='normal')
         self.owner.big_tab.config(state='normal')
-        self.refresh.config(text='Scan drives again',command=self.start,state='normal')
+        self.whole.config(state='normal')
+        self.pick.config(state='normal')
+        self.refresh.config(text='Scan folders again' if self.roots else 'Scan drives again',command=self.start,state='normal')
         self.render()
         text=f'{len(done):,} files moved to the Recycle Bin.'
         if problem:text+='\nStopped. Review this file before retrying:\n'+problem
@@ -682,6 +856,8 @@ class Window:
         self.busy=None
         self.groups=[]
         self.marked=set()
+        self.custom=False
+        self.next_roots=None
         self.roots=scan_drives()
         self.current=None
         self.visible=[]
@@ -720,12 +896,15 @@ class Window:
         self.wholebtn.pack(side='right')
         self.reportbtn=button(self.dup_actions,'Scan report',self.scan_report)
         self.reportbtn.pack(side='right',padx=8)
+        for b in (self.wholebtn,self.scanbtn,self.reportbtn,self.folderbtn):b.config(padx=8)
         self.reportbtn.config(state='disabled')
         self.large=LargePage(self,top)
         self.duplicate_panel=tk.Frame(self.r,bg=BG)
         r=self.duplicate_panel
+        self.location=label(r,'Whole PC   •   Internal drives only',9,TEAL,anchor='w')
+        self.location.pack(fill='x',padx=20,pady=(10,0))
         self.status=label(r,'',12,NAVY,True,anchor='w')
-        self.status.pack(fill='x',padx=20,pady=(18,6))
+        self.status.pack(fill='x',padx=20,pady=(3,6))
         row=tk.Frame(r,bg=BG)
         row.pack(fill='x',padx=18,pady=(4,10))
         self.kind=ttk.Combobox(row,values=KINDS,state='readonly',width=14,font=(FONT,10))
@@ -793,7 +972,7 @@ class Window:
         dialog.geometry('700x470')
         dialog.transient(self.r)
         dialog.configure(bg=BG,padx=16,pady=14)
-        label(dialog,'FileMatch 1.0.3   /   Windows x64',14,NAVY,True).pack(anchor='w')
+        label(dialog,'FileMatch 1.0.4   /   Windows x64',14,NAVY,True).pack(anchor='w')
         label(dialog,'by Harsh Trivedi',10,MUTED).pack(anchor='w',pady=(4,0))
         label(dialog,'Runs locally. Review the paths before moving copies to the Recycle Bin.',10,MUTED).pack(anchor='w',pady=(4,12))
         from tkinter.scrolledtext import ScrolledText
@@ -840,42 +1019,98 @@ class Window:
         t.pack(side='left',fill='both',expand=True)
         return t
 
-    def folders(self):
+    def folders(self,large=False):
+        if self.busy=='clean' or self.large.recycling:return
         win=tk.Toplevel(self.r)
-        win.title('Scan folders')
-        win.configure(bg=BG,padx=15,pady=15)
+        win.title('Choose folders')
         win.transient(self.r)
+        win.configure(bg=BG,padx=20,pady=18)
         win.grab_set()
-        label(win,'Search these folders and their subfolders',12,NAVY,True).pack(anchor='w')
-        box=tk.Listbox(win,width=65,height=10,font=(FONT,10),bd=0,selectmode='extended')
-        box.pack(pady=12)
-        if self.roots:box.insert('end',*map(str,self.roots))
-        label(win,'Compares all file types and nested folders, regardless of name or extension.',9,MUTED).pack(anchor='w',pady=(0,12))
-        label(win,'Internal drives only. Cloud placeholders and links are skipped. Protected copies are review-only. See Scan report.',9,MUTED).pack(anchor='w',pady=(0,12))
-        def add():
-            d=filedialog.askdirectory(parent=win)
-            if d:
-                if not internal_drive(Path(d).anchor):
-                    return messagebox.showinfo('Scan folders','Choose a folder on an internal drive. External and network devices are excluded.',parent=win)
-                if str(Path(d)) not in box.get(0,'end'):box.insert('end',str(Path(d)))
+        win.bind('<Escape>',lambda e:win.destroy())
+        label(win,'Where should FileMatch look?',14,NAVY,True).pack(anchor='w')
+        label(win,'Only the folders below and their subfolders will be scanned. Internal drives only.',10,MUTED).pack(anchor='w',pady=(3,12))
+        entryrow=tk.Frame(win,bg=BG)
+        entryrow.pack(fill='x')
+        entry=tk.Entry(entryrow,font=(FONT,11),bd=0,highlightthickness=1,highlightbackground='#c8d5df')
+        entry.pack(side='left',fill='x',expand=True,ipady=8,padx=(0,6))
+        panel=tk.Frame(win,bg=WHITE,padx=8,pady=6)
+        panel.pack(fill='both',expand=True,pady=(12,4))
+        box=tk.Listbox(panel,width=65,height=7,font=(FONT,10),bd=0,selectmode='extended',exportselection=False,
+                       fg=NAVY,selectbackground='#d6eee8',selectforeground=NAVY,activestyle='none')
+        for axis,side,fill in [('x','bottom','x'),('y','right','y')]:
+            bar=ttk.Scrollbar(panel,orient='horizontal' if axis=='x' else 'vertical',command=getattr(box,axis+'view'))
+            bar.pack(side=side,fill=fill)
+            box.configure(**{axis+'scrollcommand':bar.set})
+        box.pack(fill='both',expand=True)
+        status=label(win,'',9,TEAL,anchor='w')
+        status.pack(fill='x',pady=(2,12))
+        footer=tk.Frame(win,bg=BG)
+        footer.pack(fill='x')
+        def show(paths):
+            roots=compact_roots(paths)
+            box.delete(0,'end')
+            if roots:box.insert('end',*map(str,roots))
+            status.config(text=f'{len(roots)} selected  •  Subfolders included' if roots else 'Browse or paste a folder path above to start.')
+        def validated(raw):
+            path=Path(raw.strip().strip('"'))
+            try:
+                if (path.is_absolute() and not path.anchor.startswith('\\') and '..' not in path.parts
+                        and not any(x.lower() in ('$recycle.bin','system volume information') for x in path.parts)
+                        and scan_folder_ok(path) and path.is_dir()):
+                    with os.scandir(path):pass
+                    return path
+            except (OSError,ValueError):pass
+            messagebox.showinfo('Choose folders','Choose an accessible folder on an internal drive. Links, cloud placeholders and external drives are excluded.\n\n'+str(path),parent=win)
+        def add(raw):
+            path=validated(raw)
+            if path is None:return False
+            old=list(box.get(0,'end'))
+            show([*old,path])
+            if old==list(box.get(0,'end')):status.config(text='Already included in the folders above.')
+            entry.delete(0,'end')
+            return True
+        def browse():
+            d=filedialog.askdirectory(parent=win,mustexist=True,title='Add a folder to scan')
+            return bool(d) and add(d)
         def remove():
             for i in reversed(box.curselection()):box.delete(i)
-        def reset():
-            box.delete(0,'end')
-            if DEFAULT:box.insert('end',*map(str,DEFAULT))
+            show(box.get(0,'end'))
         def apply():
-            if not box.size():return messagebox.showinfo('Scan folders','Add at least one local folder.',parent=win)
-            self.roots=list(map(Path,box.get(0,'end')))
+            if entry.get().strip() and not add(entry.get()):return
+            paths=[validated(d) for d in box.get(0,'end')]
+            if not paths:
+                if not browse():return
+                paths=list(map(Path,box.get(0,'end')))
+            if None in paths:return
             win.destroy()
-            self.scan()
-        for name,fn in [('Add folder',add),('Remove',remove),('Personal folders',reset)]:
-            button(win,name,fn).pack(side='left',padx=(0,8))
-        button(win,'Scan now',apply,TEAL,WHITE).pack(side='right')
+            if large:
+                self.large.roots=paths
+                self.large.start()
+            elif self.busy=='scan':
+                self.next_roots=paths
+                self.stop()
+            else:
+                self.custom=True
+                self.roots=paths
+                self.scan()
+        button(entryrow,'Add path',lambda:add(entry.get())).pack(side='left',padx=(0,6))
+        button(entryrow,'Browse…',browse,TEAL,WHITE).pack(side='left')
+        entry.bind('<Return>',lambda e:add(entry.get()))
+        box.bind('<Delete>',lambda e:remove())
+        button(footer,'Remove',remove).pack(side='left')
+        button(footer,'Clear all',lambda:show([])).pack(side='left',padx=6)
+        button(footer,'Personal folders',lambda:show(DEFAULT)).pack(side='left')
+        button(footer,'Scan folders',apply,TEAL,WHITE).pack(side='right')
+        button(footer,'Cancel',win.destroy).pack(side='right',padx=6)
+        show((self.large.roots or []) if large else self.roots if self.custom else [])
+        entry.focus_set()
+
 
     def whole_pc(self):
         if self.busy:return
         roots=scan_drives()
         if not roots:return messagebox.showinfo('Whole PC','No internal drives could be verified. External and network devices are excluded.',parent=self.r)
+        self.custom=False
         self.roots=roots
         self.scan()
 
@@ -895,9 +1130,10 @@ class Window:
         self.busy=mode
         self.big_tab.config(state='disabled' if mode=='clean' else 'normal')
         for b in (self.folderbtn,self.wholebtn,self.allbtn,self.clearbtn,self.reportbtn):b.configure(state='disabled' if mode else 'normal')
+        if mode=='scan':self.folderbtn.configure(state='normal')
         self.kind.configure(state='disabled' if mode else 'readonly')
         self.scope.configure(state='disabled' if mode else 'readonly')
-        self.scanbtn.configure(text='Stop' if mode else 'Scan again',command=self.stop if mode else self.scan,state='normal')
+        self.scanbtn.configure(text='Stop' if mode else ('Scan folders again' if self.custom else 'Scan again'),command=self.stop if mode else self.scan,state='normal')
         self.update_count()
         self.details()
 
@@ -921,6 +1157,7 @@ class Window:
         if not self.roots:return self.folders()
         self.kind.current(0)
         self.scope.current(0)
+        self.location.config(text=('Selected folders' if self.custom else 'Whole PC')+'   •   '+'   •   '.join(map(str,self.roots)))
         self.job=Scan()
         self.filter()
         self.lock('scan')
@@ -948,7 +1185,11 @@ class Window:
         except queue.Empty:pass
         else:
             self.lock(None)
-            if kind=='scan':
+            if self.next_roots is not None:
+                self.roots,self.next_roots=self.next_roots,None
+                self.custom=True
+                self.scan()
+            elif kind=='scan':
                 if self.job.stop:
                     self.status.config(text='Scan stopped. No files moved.')
                     self.note.config(text='Use Scan again to start over.')

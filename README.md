@@ -6,19 +6,19 @@ Find exact duplicate photos, documents, videos and other files on internal Windo
 
 [Microsoft Store](https://apps.microsoft.com/detail/9NFKW96Z2T58) · [Source releases](https://github.com/Harsh-9110/FileMatch/releases)
 
-## Version 1.0.3
+## Version 1.0.4
 
-- Scan defaults to all verified internal drives. Whole PC refreshes that scope, and Choose folders limits it.
+- Scan defaults to all verified internal drives. Whole PC refreshes that scope, and Choose folders starts a separate list. Browse or paste paths, add multiple folders, then click Scan folders. Each tab has its own scope.
 - Matches are independent of file names, extensions and folders. All regular nonempty file types are included, including extensionless files and additional video formats.
 - Subfolders and hidden files are inspected. A scan report lists selected roots, file types, skipped entries and review-only copies.
 - USB drives, external storage, memory cards and network locations are excluded. Storage-bus checks also reject USB hard disks that Windows labels as fixed drives. Unverifiable drives are skipped.
-- Matching uses size, SHA-256 and a full byte comparison. Edited or recompressed media is not an exact duplicate. Hard links, junctions, cloud placeholders and inaccessible entries are skipped.
+- Large files are sampled to rule out mismatches. Exact matches require a full byte comparison. FileMatch also checks SHA-256 before recycling duplicates. Edited or recompressed media is not an exact duplicate. Hard links, junctions, cloud placeholders and inaccessible entries are skipped.
 - Duplicates keeps one copy per group. Select all extras covers eligible copies across all scanned groups, and Select shown follows filters. New scans reset old result filters.
 - Large files supports individual selection and moving selected files to the Recycle Bin after a separate confirmation. These files do not need to be duplicates. Changing filters clears selections that leave the view.
 - Protected system/application files, hidden/read-only files and virtual disks are review-only. Docker/WSL disk images cannot be removed by FileMatch.
 - Large-video scanning can be stopped between read chunks. Reading all internal drives may take time.
 
-Version 1.0.3 is an update build. Store availability depends on Microsoft's certification and rollout. Historical GitHub EXEs are unsigned and can be blocked by Windows. Keep Windows security protections enabled.
+Version 1.0.4 is an update build. Store availability depends on Microsoft's certification and rollout. Historical GitHub EXEs are unsigned and can be blocked by Windows. Keep Windows security protections enabled.
 
 Review paths and keep backups before confirming a move. Identical files can serve different projects. FileMatch never deliberately falls back to permanent deletion. Files that exceed the Windows Recycle Bin limit may be refused. Moving files to the Bin does not free their space until you empty it using Windows.
 
