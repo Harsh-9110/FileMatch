@@ -1,5 +1,5 @@
 """Local file duplicate finder. Only the review window can request recycling."""
-import os, stat, hashlib, ctypes, threading, queue, re
+import time, os, stat, hashlib, ctypes, threading, queue, re
 from collections import defaultdict
 from pathlib import Path
 from dataclasses import dataclass
@@ -224,7 +224,20 @@ def priority(p):
     return (p.safe,copy,rank,len(name),p.sig[3],name)
 
 class Scan:
-    def __init__(self):
+    @property
+    def stop(self):
+        return self._stop or (self.cancel_parent is not None and self.cancel_parent.stop)
+
+    @stop.setter
+    def stop(self,value):
+        self._stop=value
+
+    def __init__(self,quick=False):
+        self.quick=quick
+        self.cancel_parent=None
+        self.phase='Finding files'
+        self.progress=None
+        self.started=time.monotonic()
         self.count=self.skipped=self.links=0
         self.status='Looking for files…'
         self.stop=False
@@ -242,7 +255,7 @@ class Scan:
 
     def report(self):
         state='Stopped before completion' if self.stop else 'Finished'
-        text=[state,'','Selected folders (including subfolders):',*map(str,self.roots),
+        text=[state,'Quick scan skips protected, application and hidden folders.' if self.quick else 'Full comparison','','Selected folders (including subfolders):',*map(str,self.roots),
               '',f'Nonempty files found: {self.count:,}',f'Exact duplicate groups: {len(self.groups):,}',
               '', 'Files found by type:']
         text.extend(f'{name}: {count:,}' for name,count in sorted(self.types.items()))
@@ -299,11 +312,16 @@ class Scan:
                                     name=entry.name.lower()
                                     if name in ('$recycle.bin','system volume information'):
                                         self.skip('Recycle Bin or volume metadata',entry.path)
+                                    elif self.quick and (name in IGNORE or name.startswith(('$','.')) or attrs & UNSAFE):
+                                        self.skip('Protected or hidden folder skipped in Quick scan',entry.path)
                                     else:
                                         pending.append((entry.path,safe and name not in IGNORE and not name.startswith(('onedrive','$','.'))))
                                     continue
                                 if not stat.S_ISREG(s.st_mode) or not s.st_size:
                                     self.skip('Empty or non-regular file',entry.path)
+                                    continue
+                                if self.quick and (attrs & UNSAFE or entry.name.startswith(('$','.'))):
+                                    self.skip('Hidden or system file skipped in Quick scan',entry.path)
                                     continue
                                 # Windows directory entries already include size and time. Delay
                                 # opening files and querying their IDs until another size matches.
@@ -316,18 +334,77 @@ class Scan:
                 except OSError as e:self.skip(f'Cannot read folder ({type(e).__name__})',folder)
         total=sum(len(items) for items in sizes.values() if len(items)>1)
         done=0
-        for size in sorted(sizes,reverse=True):
-            if self.stop:return
-            items=sizes.pop(size)
-            if len(items)<2:continue
-            self.status=f'Comparing {done:,} / {total:,} files   •   {space(size)} each'
-            try:
-                self.compare_size(size,items)
-            except InterruptedError:
+        self.phase='Comparing contents'
+        self.progress=0.0
+        # Give big files sequential disk access. Batch smaller files so a
+        # bounded pool can overlap Windows open/read waits without queuing
+        # hundreds of thousands of futures or retaining the entire index.
+        def batches():
+            batch=[]
+            count=0
+            for size in sorted(sizes,reverse=True):
                 if self.stop:return
-                raise
-            done+=len(items)
+                items=sizes.pop(size)
+                if len(items)<2:continue
+                if size>=1024*1024:
+                    yield [(size,items)]
+                    continue
+                batch.append((size,items))
+                count+=len(items)
+                if count>=64:
+                    yield batch
+                    batch=[]
+                    count=0
+            if batch:yield batch
+
+        def compare_batch(batch):
+            worker=Scan()
+            worker.cancel_parent=self
+            for size,items in batch:
+                if self.stop:break
+                try:worker.compare_size(size,items)
+                except InterruptedError:
+                    if not self.stop:raise
+                    break
+            return worker,sum(len(items) for _,items in batch)
+
+        def advance(n):
+            nonlocal done
+            done+=n
+            self.progress=done/max(1,total)
+            self.status=f'{done:,} of {total:,} candidates   •   {len(self.groups):,} matching groups'
+
+        from concurrent.futures import ThreadPoolExecutor
+        from collections import deque
+        pending=deque()
+        def collect():
+            worker,n=pending.popleft().result()
+            self.groups.extend(worker.groups)
+            self.links+=worker.links
+            self.skipped+=worker.skipped
+            for reason,c in worker.reasons.items():self.reasons[reason]+=c
+            self.examples.extend(worker.examples[:100-len(self.examples)])
+            advance(n)
+        with ThreadPoolExecutor(max_workers=4,thread_name_prefix='FileMatch') as pool:
+            for batch in batches():
+                if self.stop:return
+                if batch[0][0]>=1024*1024 or total<128:
+                    for size,items in batch:
+                        self.status=f'Comparing {len(items):,} files of {space(size)} each'
+                        try:self.compare_size(size,items)
+                        except InterruptedError:
+                            if self.stop:return
+                            raise
+                        advance(len(items))
+                else:
+                    pending.append(pool.submit(compare_batch,batch))
+                    if len(pending)>=8:collect()
+            while pending and not self.stop:collect()
+        if self.stop:return
+        self.phase='Sorting results'
+        self.progress=1.0
         self.groups.sort(key=lambda x:x[1][0].size*(len(x[1])-1),reverse=True)
+
 
     def candidate(self,item,size):
         path,mtime,safe=item
@@ -400,15 +477,21 @@ class Scan:
                 length=min(1024*1024,size-offset)
                 following=[]
                 for group,prefix in active:
-                    blocks=defaultdict(list)
+                    blocks=[]
                     for p in group:
                         if self.stop:raise InterruptedError
                         try:
                             block=handles[p].read(length)
                             if len(block)!=length:raise OSError('Short read')
-                            blocks[block].append(p)
+                            # Compare common blocks directly, avoiding a second hash
+                            # of every megabyte of each identical video.
+                            for known,part in blocks:
+                                if block==known:
+                                    part.append(p)
+                                    break
+                            else:blocks.append((block,[p]))
                         except OSError as e:self.skip(f'Cannot read file ({type(e).__name__})',p.path)
-                    for data,part in blocks.items():
+                    for data,part in blocks:
                         if len(part)<2:continue
                         h=prefix.copy()
                         h.update(data)
@@ -595,6 +678,7 @@ class LargePage:
         self.pick=button(self.actions,'Choose folders',lambda:owner.folders(True))
         self.pick.pack(side='left',padx=8)
         self.refresh=button(self.actions,'Scan drives',self.start,TEAL,WHITE)
+        for control in (self.whole,self.pick,self.refresh):control.config(padx=8)
         self.refresh.pack(side='right')
         self.job=None
         self.entries=[]
@@ -856,6 +940,10 @@ class Window:
         self.busy=None
         self.groups=[]
         self.marked=set()
+        self.quick=False
+        self.search_timer=None
+        self.page_rows=[]
+        self.page=0
         self.custom=False
         self.next_roots=None
         self.roots=scan_drives()
@@ -867,6 +955,7 @@ class Window:
         r.protocol('WM_DELETE_WINDOW',self.close)
         style=ttk.Style()
         style.theme_use('clam')
+        style.configure('Scan.Horizontal.TProgressbar',background=TEAL,troughcolor='#e5eff2',borderwidth=0,lightcolor=TEAL,darkcolor=TEAL,thickness=8)
         style.configure('Treeview',font=(FONT,10),rowheight=38,background=WHITE,fieldbackground=WHITE,borderwidth=0,foreground=NAVY)
         style.configure('Treeview.Heading',font=(FONT,9,'bold'),background='#e8eff4',foreground=MUTED,relief='flat',padding=(8,9))
         style.map('Treeview',background=[('selected','#d6eee8')],foreground=[('selected','#0a5f56')])
@@ -888,12 +977,14 @@ class Window:
         self.big_tab.pack(side='left')
         button(top,'About',self.about,NAVY,WHITE).pack(side='left',padx=6)
         self.dup_actions=tk.Frame(top,bg=NAVY)
+        self.startbtn=button(self.dup_actions,'New scan',self.landing)
+        self.startbtn.pack(side='left',padx=6)
         self.scanbtn=button(self.dup_actions,'Scan again',self.scan,TEAL,WHITE)
         self.scanbtn.pack(side='right')
         self.folderbtn=button(self.dup_actions,'Choose folders',self.folders)
         self.folderbtn.pack(side='right',padx=10)
         self.wholebtn=button(self.dup_actions,'Whole PC',self.whole_pc)
-        self.wholebtn.pack(side='right')
+        # Whole PC is available from New scan.
         self.reportbtn=button(self.dup_actions,'Scan report',self.scan_report)
         self.reportbtn.pack(side='right',padx=8)
         for b in (self.wholebtn,self.scanbtn,self.reportbtn,self.folderbtn):b.config(padx=8)
@@ -918,12 +1009,20 @@ class Window:
         self.totals=label(row,'',10,TEAL,True)
         self.totals.configure(bg='#dcefe9',padx=10,pady=5)
         self.totals.pack(side='left',padx=4)
+        self.search=tk.StringVar()
+        self.search.trace_add('write',self.search_changed)
+        searchbar=tk.Frame(row,bg=WHITE,padx=10,pady=6)
+        self.search_box=tk.Entry(searchbar,font=(FONT,10),bd=0,fg=NAVY,textvariable=self.search,width=15)
+        label(searchbar,'Find extras',9,MUTED,True).pack(side='left',padx=(0,8))
+        self.search_box.pack(side='left',expand=True,fill='x')
+        self.r.bind('<Control-f>',lambda e:self.search_box.focus_set() if self.search_box.winfo_ismapped() and not self.welcome.place_info() else None)
         self.allbtn=button(row,'Select all extras',self.select_all,TEAL,WHITE)
         self.allbtn.pack(side='right')
-        self.shownbtn=button(row,'Select shown',self.select_shown)
+        self.shownbtn=button(row,'Select filtered',self.select_shown)
         self.shownbtn.pack(side='right',padx=(8,0))
         self.clearbtn=button(row,'Clear',self.clear)
         self.clearbtn.pack(side='right',padx=8)
+        searchbar.pack(side='left',padx=6,fill='x',expand=True)
         foot=tk.Frame(r,bg=WHITE,padx=18,pady=12)
         foot.pack(side='bottom',fill='x')
         self.go=button(foot,'Move to Recycle Bin',self.confirm,'#a53530',WHITE)
@@ -938,7 +1037,15 @@ class Window:
         left=tk.Frame(body,bg=WHITE,width=360,highlightthickness=1,highlightbackground='#dbe5ec')
         left.pack(side='left',fill='y',padx=(0,12))
         left.pack_propagate(False)
-        self.list=self.table(left,[('Type',80),('Extras',65),('Extra size',110),('Picked',65)])
+        pages=tk.Frame(left,bg=WHITE,padx=6,pady=4)
+        pages.pack(side='bottom',fill='x')
+        self.prev=button(pages,'‹ Back',lambda:self.render_page(self.page-1),BG)
+        self.prev.pack(side='left')
+        self.next=button(pages,'Next ›',lambda:self.render_page(self.page+1),BG)
+        self.next.pack(side='right')
+        self.page_label=label(pages,'',9,MUTED,True)
+        self.page_label.pack(expand=True)
+        self.list=self.table(left,[('File name',130),('Extra',54),('Size',88),('Picked',64)])
         self.list.bind('<<TreeviewSelect>>',self.pick_group)
         right=tk.Frame(body,bg=WHITE,padx=14,pady=12,highlightthickness=1,highlightbackground='#dbe5ec')
         right.pack(side='left',fill='both',expand=True)
@@ -962,9 +1069,105 @@ class Window:
         self.files.bind('<<TreeviewSelect>>',lambda e:self.details())
         self.files.bind('<space>',lambda e:self.toggle_one())
         self.files.bind('<ButtonRelease-1>',self.click)
+        self.build_start()
         self.started=False
         self.switch(large_first)
         self.r.after(120,self.poll)
+
+    def build_start(self):
+        panel=self.welcome=tk.Frame(self.duplicate_panel,bg=BG)
+        center=tk.Frame(panel,bg=BG)
+        center.place(relx=.5,rely=.46,anchor='center',relwidth=.93)
+        label(center,'DUPLICATE FINDER',9,TEAL,True).pack()
+        label(center,'Where should we look?',23,NAVY,True).pack(pady=(4,3))
+        label(center,'Files are compared by content, even when names or extensions change.',11,MUTED).pack()
+        cards=tk.Frame(center,bg=BG)
+        cards.pack(fill='x',pady=(24,20))
+        for n,(title,detail,cmd,accent,tint) in enumerate([
+            ('Quick scan','Search internal drives for personal files. Skip hidden, system and app folders.',self.quick_scan,TEAL,'#dcf5ed'),
+            ('Choose folders','Browse or paste one or more paths. Compare files across all their subfolders.',self.folders,'#355ac2','#e6edff'),
+            ('Whole PC','Check every accessible internal drive, including protected locations. Takes longer.',self.whole_pc,'#7553b4','#efe9ff')]):
+            cards.columnconfigure(n,weight=1,uniform='cards')
+            card=tk.Frame(cards,bg=WHITE,padx=20,pady=18,highlightthickness=1,highlightbackground='#dbe4ed')
+            card.grid(row=0,column=n,padx=7,sticky='nsew')
+            icon=tk.Canvas(card,width=48,height=48,bg=WHITE,highlightthickness=0)
+            icon.pack(anchor='w')
+            icon.create_oval(0,0,47,47,fill=tint,outline='')
+            if n==0:
+                icon.create_polygon(27,8,13,26,22,26,20,40,35,20,26,20,fill=accent)
+            elif n==1:
+                icon.create_line(11,33,11,14,20,14,24,18,36,18,36,33,11,33,fill=accent,width=2,joinstyle='round')
+                icon.create_line(12,21,36,21,fill=accent,width=2)
+            else:
+                icon.create_rectangle(10,14,37,31,outline=accent,width=2)
+                icon.create_line(24,31,24,36,fill=accent,width=2)
+                icon.create_line(17,36,31,36,fill=accent,width=2)
+            label(card,title,14,NAVY,True).pack(anchor='w',pady=(10,3))
+            text=label(card,detail,10,MUTED,justify='left',anchor='nw',wraplength=240)
+            text.pack(fill='x',pady=(0,16))
+            card.bind('<Configure>',lambda event,t=text:t.configure(wraplength=max(125,event.width-46)))
+            action=button(card,('Start quick scan','Choose folders…','Scan whole PC')[n],cmd,accent if n==0 else tint,WHITE if n==0 else accent)
+            action.pack(side='bottom',fill='x')
+            for widget in (card,icon,*[child for child in card.winfo_children() if isinstance(child,tk.Label)]):
+                widget.configure(cursor='hand2')
+                widget.bind('<Button-1>',lambda e,fn=cmd:fn())
+        label(center,'Internal drives only     •     Files stay on this PC     •     Review before recycling',9,MUTED).pack()
+        self.back_results=button(panel,'‹ Back to results',self.resume_results,BG,TEAL)
+        self.activity=tk.Frame(self.duplicate_panel,bg=BG)
+        card=tk.Frame(self.activity,bg=WHITE,padx=30,pady=26,highlightthickness=1,highlightbackground='#dae4ef')
+        card.place(relx=.5,rely=.46,relwidth=.74,anchor='center')
+        self.stage=label(card,'Finding files',17,NAVY,True,anchor='w')
+        self.stage.pack(fill='x')
+        self.activity_scope=label(card,'',10,MUTED,anchor='w')
+        self.activity_scope.pack(fill='x',pady=(2,16))
+        self.meter=ttk.Progressbar(card,mode='indeterminate',maximum=100,style='Scan.Horizontal.TProgressbar')
+        self.meter.pack(fill='x')
+        self.scan_stats=label(card,'',11,TEAL,True,anchor='w')
+        self.scan_stats.pack(fill='x',pady=(14,4))
+        self.scan_detail=label(card,'',9,MUTED,anchor='w')
+        self.scan_detail.pack(fill='x')
+        label(card,'You can stop the scan at any time. No files will be moved.',9,MUTED,anchor='w').pack(fill='x',pady=(18,0))
+
+    def landing(self):
+        if self.busy:return
+        self.welcome.place(relwidth=1,relheight=1)
+        self.welcome.lift()
+        if hasattr(self,'job'):self.back_results.place(x=14,y=3)
+        self.dup_actions.pack_forget()
+
+    def resume_results(self):
+        self.welcome.place_forget()
+        self.dup_actions.pack(side='right')
+
+    def quick_scan(self):
+        self.whole_pc(quick=True)
+
+    def render_page(self,number,focus=None):
+        pages=max(1,(len(self.visible)+99)//100)
+        self.page=max(0,min(number,pages-1))
+        self.prev.config(state='normal' if self.page else 'disabled')
+        self.next.config(state='normal' if self.page+1<pages else 'disabled')
+        self.page_label.config(text=f'{self.page+1:,} / {pages:,}')
+        self.current=None
+        self.preview_id+=1
+        self.list.delete(*self.list.get_children())
+        self.files.delete(*self.files.get_children())
+        self.page_rows=self.visible[self.page*100:self.page*100+100]
+        for i,eligible in self.page_rows:
+            keeper=self.groups[i][1][0]
+            self.list.insert('','end',iid=str(i),values=(keeper.path.name,len(eligible),space(len(eligible)*keeper.size),'–'))
+        if self.page_rows:
+            key=str(focus) if focus is not None and self.list.exists(str(focus)) else str(self.page_rows[0][0])
+            self.list.selection_set(key)
+            self.list.see(key)
+        self.update_count()
+        self.details()
+
+    def search_changed(self,*args):
+        if self.search_timer:self.r.after_cancel(self.search_timer)
+        self.search_timer=self.r.after(180,self.filter)
+        self.go.configure(state='disabled')
+
 
     def about(self):
         dialog=tk.Toplevel(self.r)
@@ -972,7 +1175,7 @@ class Window:
         dialog.geometry('700x470')
         dialog.transient(self.r)
         dialog.configure(bg=BG,padx=16,pady=14)
-        label(dialog,'FileMatch 1.0.4   /   Windows x64',14,NAVY,True).pack(anchor='w')
+        label(dialog,'FileMatch 1.0.5   /   Windows x64',14,NAVY,True).pack(anchor='w')
         label(dialog,'by Harsh Trivedi',10,MUTED).pack(anchor='w',pady=(4,0))
         label(dialog,'Runs locally. Review the paths before moving copies to the Recycle Bin.',10,MUTED).pack(anchor='w',pady=(4,12))
         from tkinter.scrolledtext import ScrolledText
@@ -996,7 +1199,7 @@ class Window:
         else:
             self.large.actions.pack_forget()
             self.large.panel.pack_forget()
-            self.dup_actions.pack(side='right')
+            if not self.welcome.place_info():self.dup_actions.pack(side='right')
             self.duplicate_panel.pack(fill='both',expand=True)
             if not self.started:
                 self.started=True
@@ -1006,7 +1209,7 @@ class Window:
                 self.scanbtn.config(text='Scan')
                 self.update_count()
                 self.details()
-                if not self.roots:self.scanbtn.config(command=self.folders)
+                self.landing()
 
     def table(self,parent,columns,wide=False):
         t=ttk.Treeview(parent,columns=[x for x,_ in columns],show='headings',selectmode='browse',height=3)
@@ -1090,6 +1293,7 @@ class Window:
                 self.next_roots=paths
                 self.stop()
             else:
+                self.quick=False
                 self.custom=True
                 self.roots=paths
                 self.scan()
@@ -1106,8 +1310,9 @@ class Window:
         entry.focus_set()
 
 
-    def whole_pc(self):
+    def whole_pc(self,quick=False):
         if self.busy:return
+        self.quick=quick
         roots=scan_drives()
         if not roots:return messagebox.showinfo('Whole PC','No internal drives could be verified. External and network devices are excluded.',parent=self.r)
         self.custom=False
@@ -1128,6 +1333,11 @@ class Window:
 
     def lock(self,mode):
         self.busy=mode
+        self.startbtn.configure(state='disabled' if mode else 'normal')
+        self.search_box.configure(state='disabled' if mode else 'normal')
+        if mode!='scan':
+            self.activity.place_forget()
+            self.meter.stop()
         self.big_tab.config(state='disabled' if mode=='clean' else 'normal')
         for b in (self.folderbtn,self.wholebtn,self.allbtn,self.clearbtn,self.reportbtn):b.configure(state='disabled' if mode else 'normal')
         if mode=='scan':self.folderbtn.configure(state='normal')
@@ -1153,12 +1363,26 @@ class Window:
         self.status.config(text='Stopping after the current file…')
 
     def scan(self):
-        self.groups=[]
+        if self.busy:return
         if not self.roots:return self.folders()
+        self.groups=[]
+        self.search.set('')
+        self.welcome.place_forget()
+        if self.duplicate_panel.winfo_manager():self.dup_actions.pack(side='right')
+        self.activity.place(relwidth=1,relheight=1)
+        self.activity.lift()
+        self.meter.config(mode='indeterminate',value=0)
+        self.meter.start(22)
+        self.stage.config(text='Finding files')
+        self.scan_detail.config(text='Reading folders…')
+        self.scan_stats.config(text='Preparing scan…')
         self.kind.current(0)
         self.scope.current(0)
-        self.location.config(text=('Selected folders' if self.custom else 'Whole PC')+'   •   '+'   •   '.join(map(str,self.roots)))
-        self.job=Scan()
+        scope='Selected folders' if self.custom else 'Quick scan' if self.quick else 'Whole PC'
+        paths=scope+'   •   '+'   •   '.join(map(str,self.roots))
+        self.location.config(text=paths)
+        self.activity_scope.config(text=paths)
+        self.job=Scan(quick=self.quick)
         self.filter()
         self.lock('scan')
         self.note.config(text='Deep scan of selected folders and subfolders. All file types. Protected copies are review-only. Large videos may take time; Stop cancels between data chunks.')
@@ -1180,12 +1404,22 @@ class Window:
                 self.thumbnail=ImageTk.PhotoImage(im,master=self.r)
                 self.pic.config(image=self.thumbnail,compound='left',text=self.caption,
                                 wraplength=max(100,self.pic.winfo_width()-im.width-50))
-        if self.busy and not self.job.stop:self.status.config(text=self.job.status)
+        if self.busy=='scan':
+            j=self.job
+            elapsed=int(time.monotonic()-j.started)
+            self.stage.config(text='Stopping…' if j.stop else j.phase)
+            self.scan_stats.config(text=f'{j.count:,} files found    •    {len(j.groups):,} groups    •    {elapsed//60:02}:{elapsed%60:02}')
+            self.scan_detail.config(text=j.status)
+            if j.progress is not None:
+                if str(self.meter['mode'])=='indeterminate':self.meter.stop()
+                self.meter.config(mode='determinate',value=100*j.progress)
+        elif self.busy and not self.job.stop:self.status.config(text=self.job.status)
         try:kind,data=self.events.get_nowait()
         except queue.Empty:pass
         else:
             self.lock(None)
             if self.next_roots is not None:
+                self.quick=False
                 self.roots,self.next_roots=self.next_roots,None
                 self.custom=True
                 self.scan()
@@ -1198,20 +1432,32 @@ class Window:
                     extras=[p for h,ps in self.groups for p in ps[1:]]
                     self.status.config(text=f'{self.job.count:,} files checked     •     {len(self.groups):,} groups     •     {len(extras):,} extra copies     •     {space(sum(p.size for p in extras))} total')
                     protected=sum(not p.safe for _,ps in self.groups for p in ps[1:])
-                    self.note.config(text=f'Select all extras selects eligible copies across all groups. Protected copies are review-only: {protected:,}. Skipped entries: {self.job.skipped+self.job.links:,}. See Scan report.')
+                    self.note.config(text=f'Select filtered covers all matching pages. Protected copies: {protected:,}   •   Skipped: {self.job.skipped+self.job.links:,}   •   See Scan report.')
                     self.filter()
             elif kind=='clean':
-                count,problem=data
+                moved,problem=data
+                count=len(moved)
                 text=f'{count:,} copies moved to the Recycle Bin.'
                 if problem:text+='\nStopped safely. Please review this file before retrying.\n'+problem
                 elif self.job.stop:text+='\nStopped at your request.'
                 text+='\n\nReview the Recycle Bin before emptying it to free disk space.'
                 messagebox.showinfo('FileMatch',text,parent=self.r)
-                self.scan()
-            else:messagebox.showerror('Scan failed',data,parent=self.r)
+                # Keep the verified snapshot. Remove completed moves without
+                # forcing a fresh disk scan. Cleanup rechecks every future pair.
+                self.groups=[(h,remaining) for h,ps in self.groups if len(remaining:=[p for p in ps if p not in moved])>1]
+                self.job=self.completed_scan
+                self.job.groups=self.groups
+                self.status.config(text=f'{len(self.groups):,} groups remaining   •   {count:,} copies moved')
+                self.note.config(text='Results reflect the last scan and completed moves. Scan again to include other changes.')
+                self.filter()
+            else:
+                self.status.config(text='Scan interrupted. Choose New scan to try again.')
+                messagebox.showerror('Scan failed',data,parent=self.r)
         self.r.after(120,self.poll)
 
     def allowed(self,keeper,p):
+        query=self.search.get().strip().casefold()
+        if query and query not in str(p.path).casefold():return False
         if self.kind.current() and category(p)!=self.kind.get():return False
         scope=self.scope.current()
         if scope==1:return keeper.path.parent==p.path.parent
@@ -1219,27 +1465,33 @@ class Window:
         return True
 
     def filter(self,focus=None):
-        self.preview_id+=1
+        if self.search_timer:
+            self.r.after_cancel(self.search_timer)
+            self.search_timer=None
         self.thumbnail=None
         self.marked.clear()
-        self.current=None
         self.visible=[]
-        self.list.delete(*self.list.get_children())
-        self.files.delete(*self.files.get_children())
+        kind=self.kind.get() if self.kind.current() else ''
+        scope=self.scope.current()
+        drive=self.scope.get()[:2]
+        query=self.search.get().strip().casefold()
+        number=0
+        total=amount=0
         for i,(h,ps) in enumerate(self.groups):
-            eligible=[p for p in ps[1:] if self.allowed(ps[0],p)]
+            eligible=ps[1:]
+            if query:eligible=[p for p in eligible if query in str(p.path).casefold()]
+            if kind:eligible=[p for p in eligible if category(p)==kind]
+            if scope==1:eligible=[p for p in eligible if ps[0].path.parent==p.path.parent]
+            elif scope>=2:eligible=[p for p in eligible if p.path.drive.upper()==drive]
             if not eligible:continue
+            if focus==i:number=len(self.visible)//100
             self.visible.append((i,eligible))
-            self.list.insert('','end',iid=str(i),values=(eligible[0].path.suffix[1:].upper(),len(eligible),space(len(eligible)*ps[0].size),'–'))
-        self.totals.config(text=f'{sum(len(a) for _,a in self.visible):,} extras  /  {space(sum(len(a)*a[0].size for _,a in self.visible))}')
-        self.pic.configure(image='',text='No matches in this view. Try All types or All folders.' if self.groups else 'No duplicate groups to display.')
+            total+=len(eligible)
+            amount+=len(eligible)*ps[0].size
+        self.totals.config(text=f'{total:,} extras  /  {space(amount)}')
+        self.pic.configure(image='',text='No matches. Clear Find or change the filters.' if self.groups else 'No duplicate groups to display.')
         self.path.configure(text='')
-        if self.visible:
-            key=str(focus) if focus is not None and self.list.exists(str(focus)) else str(self.visible[0][0])
-            self.list.selection_set(key)
-            self.list.see(key)
-        self.update_count()
-        self.details()
+        self.render_page(number,focus)
 
     def pick_group(self,event=None):
         if not self.list.selection():return
@@ -1332,14 +1584,15 @@ class Window:
 
     def select_all(self):
         if self.busy:return
-        if self.kind.current()!=0 or self.scope.current()!=0:
+        if self.kind.current()!=0 or self.scope.current()!=0 or self.search.get():
+            self.search.set('')
             self.kind.current(0)
             self.scope.current(0)
             self.filter(self.current)
         self.select_shown()
 
     def select_shown(self):
-        if self.busy:return
+        if self.busy or self.search_timer:return
         self.marked={p for _,ps in self.visible for p in ps if p.safe}
         self.update_count()
         self.rows()
@@ -1350,7 +1603,7 @@ class Window:
         self.rows()
 
     def update_count(self):
-        for i,ps in self.visible:
+        for i,ps in self.page_rows:
             n=sum(p in self.marked for p in ps)
             self.list.set(str(i),'Picked',str(n) if n else '–')
         self.chosen.config(text=f'{len(self.marked):,} selected   •   {space(sum(p.size for p in self.marked))}')
@@ -1359,12 +1612,13 @@ class Window:
         self.go.config(state='normal' if self.marked and not self.busy else 'disabled')
 
     def confirm(self):
-        if self.busy or not self.marked:return
+        if self.busy or not self.marked or self.search_timer:return
         plan=[(h,ps[0],p) for h,ps in self.groups for p in ps[1:] if p in self.marked and p.safe and self.allowed(ps[0],p)]
         if not plan or len(plan)!=len(self.marked):return
         total=space(sum(p.size for _,_,p in plan))
         prompt=f'Move {len(plan):,} extra copies ({total}) to the Windows Recycle Bin?\n\nView: {self.kind.get()} • {self.scope.get()}\nOne verified copy will stay in each group. Moving files can affect backups, projects or synced folders.\n\nReview the selected paths first. Continue?'
         if not messagebox.askyesno('Review your selection',prompt,default='no',icon='warning',parent=self.r):return
+        self.completed_scan=self.job
         self.job=Scan()
         self.lock('clean')
         self.note.config(text='Rechecking each pair before moving the selected copy. Stop leaves completed moves in the Recycle Bin.')
@@ -1379,7 +1633,7 @@ class Window:
                     error=f'{p.path}\n{e}'
                     break
                 done+=1
-            self.events.put(('clean',(done,error)))
+            self.events.put(('clean',({p for _,_,p in plan[:done]},error)))
         threading.Thread(target=work,daemon=False).start()
 
 if __name__=='__main__':

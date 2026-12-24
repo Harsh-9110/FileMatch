@@ -4,8 +4,9 @@ FileMatch processes file paths, sizes and contents locally to identify exact
 duplicates. Photo previews are decoded locally. The app does not upload files,
 collect analytics, advertise, check for updates or save scan history.
 
-The default scan covers verified internal drives and their subfolders, including
-hidden folders where Windows permits access. External and network storage is
+Whole PC covers verified internal drives and their subfolders, including
+hidden folders where Windows permits access. Quick scan skips hidden files
+and common system and application folders. External and network storage is
 excluded. You can choose specific internal folders instead. Scan reports show
 paths and skipped entries locally and are not automatically sent or saved.
 
