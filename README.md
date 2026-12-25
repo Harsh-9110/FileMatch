@@ -8,6 +8,16 @@ Find exact duplicate photos, documents, videos and other files on internal Windo
 
 The standalone EXE is unsigned. If Windows blocks it, use the Microsoft Store edition and keep Windows security enabled.
 
+## Screenshots
+
+These screenshots show FileMatch 1.0.5 with sample files. Select any image to see it at full size.
+
+| Choose how to scan | Review duplicate copies |
+| :---: | :---: |
+| [![FileMatch home screen with Quick scan, Choose folders and Whole PC](assets/screenshots/01-Start.png)](assets/screenshots/01-Start.png) | [![Three identical videos in different folders, with one kept and two selected for the Recycle Bin](assets/screenshots/02-Duplicates.png)](assets/screenshots/02-Duplicates.png) |
+| **Explore large files** | **Track scan progress** |
+| [![Large files over 1 GB sorted by size, with filters for drive and file type](assets/screenshots/03-Large-files.png)](assets/screenshots/03-Large-files.png) | [![Quick scan comparing file contents with a progress bar, file count, matching groups and elapsed time](assets/screenshots/04-Scan-progress.png)](assets/screenshots/04-Scan-progress.png) |
+
 ## Version 1.0.5
 
 - Quick scan skips hidden, application and system folders. Whole PC includes all verified internal drives, including protected folders where accessible. Choose folders starts a separate list. Browse or paste paths, add multiple folders, then click Scan folders. Each tab has its own scope.
